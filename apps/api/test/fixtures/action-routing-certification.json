@@ -47,7 +47,67 @@
       "message": "Schedule a tour.",
       "expectedMode": "transactional",
       "expectedIntent": "tour",
-      "expectedActionType": null
+      "expectedActionType": "external_booking"
+    },
+    {
+      "id": "daycare-waitlist",
+      "tenant": "daycarespots",
+      "message": "Please join the waitlist.",
+      "expectedMode": "transactional",
+      "expectedIntent": "waitlist",
+      "expectedActionType": "join_waitlist",
+      "expectedFallback": true
+    },
+    {
+      "id": "appointment-natural-language",
+      "tenant": "frontdeskwise",
+      "message": "Could you book an appointment for next Tuesday?",
+      "expectedMode": "transactional",
+      "expectedIntent": "booking",
+      "expectedActionType": "book_appointment"
+    },
+    {
+      "id": "quote-natural-language",
+      "tenant": "quote",
+      "message": "I need an estimate for a repair.",
+      "expectedMode": "transactional",
+      "expectedIntent": "quote",
+      "expectedActionType": "request_quote"
+    },
+    {
+      "id": "emergency-service",
+      "tenant": "hvac",
+      "message": "I need emergency AC repair now.",
+      "expectedMode": "transactional",
+      "expectedIntent": "emergency",
+      "expectedActionType": "call_emergency"
+    },
+    {
+      "id": "capture-lead",
+      "tenant": "frontdeskwise",
+      "message": "I want someone to contact me.",
+      "expectedMode": "transactional",
+      "expectedIntent": "lead",
+      "expectedActionType": "contact_team"
+    },
+    {
+      "id": "external-link",
+      "tenant": "external-link",
+      "message": "Open the link.",
+      "expectedMode": "transactional",
+      "expectedIntent": "general",
+      "expectedActionType": "open_link"
+    },
+    {
+      "id": "provider-backed-completion",
+      "tenant": "british-swim-school",
+      "message": "Register my child for swim lessons.",
+      "expectedMode": "transactional",
+      "expectedIntent": "enrollment",
+      "expectedActionType": "enroll",
+      "providerAvailable": false,
+      "writeConfirmationRequired": true,
+      "expectedFallback": true
     },
     {
       "id": "hours-knowledge",

@@ -43,6 +43,22 @@ test("website action extraction records safe evidence and keeps uncertain candid
   assert.ok(candidates.every((item) => item.evidence.length > 0 && item.confidence > 0));
 });
 
+test("software free-trial CTAs become the business-specific primary recommendation", () => {
+  const candidates = extractWebsiteActions('<a href="/start">Try HuddleMate Free</a>', "https://huddlemate.example/");
+  const candidate = candidates.find((item) => item.actionType === "request_demo");
+  assert.equal(candidate?.label, "Try HuddleMate Free");
+  assert.equal(candidate?.destination?.url, "https://huddlemate.example/start");
+
+  const actions = defaultActionFlows("HuddleMate", "AI workspace for teams", (key) => `huddle:${key}`, candidates);
+  const recommendation = actions.find((action) => action.key === "request_demo");
+  assert.equal(recommendation?.name, "Try HuddleMate Free");
+  assert.equal(recommendation?.destination?.url, "https://huddlemate.example/start");
+  const useCase = actions.find((action) => action.key === "business_fit");
+  assert.equal(useCase?.name, "Find the right HuddleMate use case");
+  assert.equal(useCase?.lifecycleStatus, "needs_review");
+  assert.equal(useCase?.enabled, false);
+});
+
 test("visitor request classification separates explanation from explicit action", () => {
   assert.equal(classifyVisitorRequest("How does booking work?").mode, "informational");
   assert.equal(classifyVisitorRequest("How does enrollment work?").mode, "informational");

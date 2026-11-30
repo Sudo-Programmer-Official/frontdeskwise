@@ -350,6 +350,31 @@ test("SalonFlow captures a small salon and a composite booking/reminders goal", 
   assert.equal(correction.main_goal, "Reminders");
 });
 
+test("business-type memory keeps a specific barbershop when a later sentence says salon", () => {
+  const salon: ActionFlow = {
+    ...flow,
+    id: "salon-memory",
+    fields: [{ id: "business_type", key: "business_type", label: "Business type", type: "select", required: true, question: "What kind of business do you run?", options: ["Barbershop", "Salon", "Spa"] }],
+    steps: [{ id: "business-type", type: "capture", fieldKey: "business_type" }],
+  };
+  const state = createActionState(salon);
+  const firstInput = "I have a barbershop.";
+  const first = extractWorkflowValues(salon, firstInput);
+  assert.equal(first.business_type, "Barbershop");
+  applyWorkflowValues(salon, state, first, firstInput);
+
+  const secondInput = "I am starting a brand new salon.";
+  const second = extractWorkflowValues(salon, secondInput);
+  assert.equal(second.business_type, "Salon");
+  applyWorkflowValues(salon, state, second, secondInput);
+  assert.equal(state.values.business_type, "Barbershop");
+
+  const correctionInput = "Actually, we are now a salon instead.";
+  const correction = extractWorkflowValues(salon, correctionInput);
+  applyWorkflowValues(salon, state, correction, correctionInput);
+  assert.equal(state.values.business_type, "Salon");
+});
+
 test("workflow software capture stores the product name instead of the whole sentence", () => {
   const field = { id: "current_software", key: "current_software", label: "Current software", type: "text", required: true, question: "Are you using any salon software today?" } as const;
   assert.equal(normalizeWorkflowFieldValue(field, "We use Mindbody right now."), "Mindbody");

@@ -186,6 +186,8 @@ export type ActionFlow = {
   origin?: ActionOrigin;
   lifecycleStatus?: ActionLifecycleStatus;
   reviewReason?: ActionReviewReason;
+  reviewedAt?: string | null;
+  reviewedBy?: string | null;
   evidence: ActionEvidence[];
   confidence: number;
   enabled: boolean;
@@ -284,6 +286,7 @@ const actionTypeForKey: Record<string, BusinessActionType> = {
   capture_lead: "contact_team",
   book_appointment: "book_appointment",
   request_demo: "request_demo",
+  business_fit: "contact_team",
   request_quote: "request_quote",
   enroll_child: "enroll",
   schedule_consultation: "book_appointment",
@@ -550,6 +553,24 @@ export const ACTION_TEMPLATES: ActionTemplate[] = [
     enabled: true,
   },
   {
+    key: "business_fit",
+    name: "Find the right use case",
+    description: "Ask a few focused questions to recommend the most relevant product use case.",
+    actionType: "contact_team",
+    triggerPhrases: ["find the right use case", "which use case is right", "is this a good fit", "help me choose a use case"],
+    triggerIntents: ["business_fit", "lead"],
+    captureMode: "conversational",
+    fields: [
+      field("business_type", "Business type", "text", "What kind of business or team would use this?"),
+      field("main_goal", "Main goal", "text", "What would you most like to improve?"),
+      field("current_software", "Current software", "text", "What do you use today?", false),
+      field("name", "Name", "text", "What’s your name?", false),
+      field("email", "Email", "email", "What email address should we use?", false),
+    ],
+    completion: completion("Thanks — I can help match your goals to the right use case."),
+    enabled: false,
+  },
+  {
     key: "schedule_service",
     name: "Schedule service",
     description: "Collect the issue and contact details needed to schedule a service visit.",
@@ -809,6 +830,7 @@ export function defaultActionFlows(
   const value = (name + " " + websiteContent).toLowerCase();
   const isSwimSchool = /\bswim(?:ming)?\b|\bswim school\b/.test(value);
   const isDaycareBusiness = /daycare|childcare|preschool|nursery|daycare\s*spots/.test(value);
+  const isSoftwareBusiness = /\b(saas|software|platform|application|app|ai|copilot|workspace|subscription|productivity)\b/.test(value);
   const keys = new Set<string>(["capture_lead"]);
   const bestCandidateByType = new Map<string, WebsiteActionCandidate>();
   for (const candidate of candidates.sort((left, right) => right.priority - left.priority || right.confidence - left.confidence)) {
@@ -819,14 +841,18 @@ export function defaultActionFlows(
     if (key) keys.add(key);
   }
   if (isDaycareBusiness) {
-    // DaycareSpots has two distinct audiences. Keep the initial owner review
-    // focused on the marketplace outcome, the provider branch, and a safe
-    // fallback instead of surfacing generic booking/quote templates.
+    // Marketplace businesses have distinct customer and provider audiences.
+    // Keep the initial owner review focused on marketplace, tour, waitlist,
+    // and safe fallback outcomes.
     keys.clear();
-    ["find_daycare", "claim_daycare", "contact_team", "capture_lead"].forEach((key) => keys.add(key));
+    ["find_daycare", "claim_daycare", "book_tour", "join_waitlist", "contact_team", "capture_lead"].forEach((key) => keys.add(key));
   } else if (keys.size === 1 && /daycare|childcare|preschool|nursery|tour/.test(value)) keys.add("book_tour");
   else if (/swim|lesson|student/.test(value)) keys.add("enroll_child");
-  else if (/salon|stylist|barber|spa|appointment/.test(value)) keys.add("book_appointment");
+  else if (isSoftwareBusiness) {
+    keys.add("request_demo");
+    keys.add("business_fit");
+  }
+  else if (/\b(salon|stylist|barber|spa|appointment)\b/.test(value)) keys.add("book_appointment");
   else if (/hvac|air condition|heating|cooling|plumb|roof|repair/.test(value)) keys.add("request_quote");
   else if (/dental|dentist|clinic|medical|health/.test(value)) keys.add("schedule_consultation");
   else {
@@ -841,20 +867,39 @@ export function defaultActionFlows(
     const action = cloneTemplate(template, idFactory(key), now);
     const canonicalName = key === "enroll_child" && isSwimSchool
       ? "Find the right swim lesson"
-      : action.name;
+      : key === "business_fit" && isSoftwareBusiness
+        ? `Find the right ${name} use case`
+        : action.name;
     const canonicalDescription = key === "enroll_child" && isSwimSchool
       ? "Help parents find a suitable lesson, check live availability, and continue to verified registration."
-      : action.description;
+      : key === "business_fit" && isSoftwareBusiness
+        ? `Help visitors find the right ${name} use case from their business type, goals, and current software.`
+        : action.description;
     action.name = canonicalName;
     action.description = canonicalDescription;
+    if (key === "business_fit" && isSoftwareBusiness) {
+      action.origin = "discovered";
+      action.lifecycleStatus = "needs_review";
+      action.reviewReason = "low_confidence";
+      action.sourceType = "system";
+      action.sourceLabel = `${name} software positioning`;
+      action.classificationReason = "Generated as a review-only software use-case recommendation.";
+      action.confidence = 0.8;
+      action.enabled = false;
+    }
     const candidate = candidateByKey.get(key);
     if (!candidate) return action;
     const tryDemoCandidate = candidate.actionType === "request_demo"
       && /\b(try|start|see|view|explore)\b/i.test(candidate.label);
+    const discoveredFreeLabel = tryDemoCandidate && /\bfree\b/i.test(candidate.label)
+      ? candidate.label.trim().slice(0, 120)
+      : null;
     return {
       ...action,
       actionType: candidate.actionType,
-      ...(candidate.destination?.url ? { executionMode: "DIRECT_LINK" as const } : {}),
+      ...(candidate.destination?.url
+        ? { executionMode: candidate.actionType === "call_business" || candidate.actionType === "call_emergency" ? "PHONE" as const : "DIRECT_LINK" as const }
+        : {}),
       ...(tryDemoCandidate
         ? { attachmentPolicy: "sales_intent" as const }
         : {}),
@@ -864,7 +909,7 @@ export function defaultActionFlows(
           triggerIntents: [],
         }
         : {}),
-      name: canonicalName,
+      name: discoveredFreeLabel ?? canonicalName,
       description: canonicalDescription,
       destination: candidate.destination,
       provider: candidate.provider,

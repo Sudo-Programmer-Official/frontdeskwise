@@ -1,3 +1,4 @@
+import "dotenv/config";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { classifyQuestionIntent, citationMatches, answerabilityDecision, rankMatches, type RankableMatch, type RetrievalIntent, type RetrievalSource } from "./retrieval.js";
@@ -26,6 +27,16 @@ type BenchmarkSite = {
 };
 
 type BenchmarkChunk = CrawlChunk & { id: string; sourceId: string; vector?: number[] };
+
+export type CrossSiteCertificationStatus = "PASS" | "FAIL" | "SKIPPED_REQUIRED";
+
+export const CROSS_SITE_THRESHOLDS = {
+  minimumHighValuePageCoverage: 0.9,
+  minimumRetrievalRelevance: 0.9,
+  minimumCitationCorrectness: 0.9,
+  minimumFallbackCorrectness: 0.98,
+  minimumActionRoutingCorrectness: 0.98,
+} as const;
 
 const sites: BenchmarkSite[] = [
   {
@@ -216,7 +227,9 @@ function deterministicPricingAnswer(question: string, chunks: BenchmarkChunk[], 
     };
   }
   return {
-    answer: `SalonFlow starts at ${plans[0].valueText} for ${plans[0].subject}${plans.length > 1 ? `. ${plans.slice(1).map((plan) => `${plan.subject} is ${plan.valueText}`).join(". ")}` : ""}.`,
+    answer: plans.length === 1
+      ? `${plans[0].subject} costs ${plans[0].valueText}.`
+      : `Available plans include ${plans.map((plan) => `${plan.subject} at ${plan.valueText}`).join(", ")}.`,
     sourceIds,
   };
 }
@@ -346,7 +359,7 @@ async function answerQuestion(
 }
 
 async function main(): Promise<void> {
-  const benchmarkKey = process.env.FRONTDESKWISE_BENCHMARK_OPENAI_API_KEY?.trim();
+  const benchmarkKey = process.env.FRONTDESKWISE_BENCHMARK_OPENAI_API_KEY?.trim() || process.env.OPENAI_API_KEY?.trim();
   const originalApiKey = process.env.OPENAI_API_KEY;
   if (benchmarkKey) process.env.OPENAI_API_KEY = benchmarkKey;
   else delete process.env.OPENAI_API_KEY;
@@ -354,6 +367,7 @@ async function main(): Promise<void> {
   const renderAdapter = createRenderedPageAdapter();
   const report: Record<string, unknown> = {
     generatedAt: new Date().toISOString(),
+    status: benchmarkKey ? "FAIL" : "SKIPPED_REQUIRED" as CrossSiteCertificationStatus,
     isolated: true,
     productionDatabaseTouched: false,
     embeddingCredentialConfigured: Boolean(benchmarkKey),
@@ -457,9 +471,9 @@ async function main(): Promise<void> {
       .filter((value): value is number => typeof value === "number");
     const metric = (key: string): number => questions.length ? Number((questions.filter((question) => question[key] === true).length / questions.length).toFixed(4)) : 0;
     report.sites = allSiteReports;
-    report.summary = {
+    const summary = {
       totalQuestions: questions.length,
-      expectedQuestions: 75,
+      expectedQuestions: sites.reduce((total, site) => total + site.questions.length, 0),
       evaluation: benchmarkKey ? "full" : "retrieval-routing-only",
       generationEvaluated: Boolean(benchmarkKey),
       crawlDurationMs: Date.now() - startedAt,
@@ -472,6 +486,30 @@ async function main(): Promise<void> {
       overallQuestionPassRate: benchmarkKey ? metric("pass") : null,
       criticalHallucinations: questions.filter((question) => question.grounding === false && question.expectedFallback !== true && question.answer && question.fallbackReason === null).length,
     };
+    report.summary = summary;
+
+    const failures: string[] = [];
+    if (!benchmarkKey) failures.push("SKIPPED_REQUIRED:FRONTDESKWISE_BENCHMARK_OPENAI_API_KEY or OPENAI_API_KEY");
+    if (allSiteReports.length !== sites.length) failures.push(`result_completeness:sites:${allSiteReports.length}/${sites.length}`);
+    if (summary.totalQuestions !== summary.expectedQuestions) failures.push(`result_completeness:questions:${summary.totalQuestions}/${summary.expectedQuestions}`);
+    for (const site of allSiteReports) {
+      const crawl = site.crawl as Record<string, unknown> | undefined;
+      const pages = Number(crawl?.pagesIndexed ?? 0);
+      if (site.error) failures.push(`crawl_failed:${String(site.id)}:${String(site.error)}`);
+      if (pages === 0) failures.push(`crawl_zero_pages:${String(site.id)}`);
+      const coverage = Number(crawl?.highValuePageCoverage ?? 0);
+      if (coverage < CROSS_SITE_THRESHOLDS.minimumHighValuePageCoverage) failures.push(`high_value_coverage:${String(site.id)}:${coverage}`);
+      const questionsForSite = Array.isArray(site.questions) ? site.questions as Record<string, unknown>[] : [];
+      if (questionsForSite.some((question) => question.generationEvaluated !== Boolean(benchmarkKey))) failures.push(`result_completeness:generation_flag:${String(site.id)}`);
+    }
+    if (summary.crawlerHighValuePageCoverage < CROSS_SITE_THRESHOLDS.minimumHighValuePageCoverage) failures.push(`high_value_coverage:aggregate:${summary.crawlerHighValuePageCoverage}`);
+    if (summary.top3RetrievalRelevance < CROSS_SITE_THRESHOLDS.minimumRetrievalRelevance) failures.push(`retrieval_relevance:${summary.top3RetrievalRelevance}`);
+    if (summary.citationCorrectness < CROSS_SITE_THRESHOLDS.minimumCitationCorrectness) failures.push(`citation_correctness:${summary.citationCorrectness}`);
+    if (summary.fallbackCorrectness < CROSS_SITE_THRESHOLDS.minimumFallbackCorrectness) failures.push(`fallback_correctness:${summary.fallbackCorrectness}`);
+    if (summary.actionRoutingCorrectness < CROSS_SITE_THRESHOLDS.minimumActionRoutingCorrectness) failures.push(`action_routing:${summary.actionRoutingCorrectness}`);
+    if (summary.criticalHallucinations > 0) failures.push(`critical_hallucinations:${summary.criticalHallucinations}`);
+    report.requiredFailures = failures;
+    report.status = !benchmarkKey ? "SKIPPED_REQUIRED" : failures.length ? "FAIL" : "PASS";
   } finally {
     await renderAdapter.close();
     if (originalApiKey === undefined) delete process.env.OPENAI_API_KEY;
@@ -481,7 +519,8 @@ async function main(): Promise<void> {
   await mkdir(outputDirectory, { recursive: true });
   const outputPath = join(outputDirectory, `cross-site-certification-${new Date().toISOString().replace(/[:.]/g, "-")}.json`);
   await writeFile(outputPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
-  console.log(JSON.stringify({ outputPath, summary: report.summary }, null, 2));
+  console.log(JSON.stringify({ outputPath, status: report.status, requiredFailures: report.requiredFailures ?? [], summary: report.summary }, null, 2));
+  if (report.status !== "PASS") process.exitCode = 1;
 }
 
 void main().catch((error) => {

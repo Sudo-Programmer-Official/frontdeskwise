@@ -411,7 +411,7 @@ export function replayWorkflowTurn(action: ActionFlow, inputState: ConversationA
   const stateBefore = cloneWorkflowState(state);
   const beforeStep = currentWorkflowStep(action, state);
   const extracted = extractWorkflowValues(action, rawInput);
-  const applied = applyWorkflowValues(action, state, extracted);
+  const applied = applyWorkflowValues(action, state, extracted, rawInput);
   invalidateWorkflowLookups(action, state, applied.updated);
   if (!applied.updated.length) {
     const current = currentWorkflowStep(action, state);
@@ -807,6 +807,7 @@ export function applyWorkflowValues(
   action: ActionFlow,
   state: ConversationActionState,
   values: Record<string, string>,
+  rawInput = "",
 ): { updated: string[]; transition: WorkflowTransition } {
   const updated: string[] = [];
   for (const field of action.fields) {
@@ -817,6 +818,7 @@ export function applyWorkflowValues(
       ? { value: resolution.canonicalValue }
       : { value: null };
     if (!validation.value) continue;
+    if (field.key === "business_type" && shouldPreserveSpecificBusinessType(state.values[field.key], validation.value, rawInput)) continue;
     if (state.values[field.key] !== validation.value) {
       state.values[field.key] = validation.value;
       updated.push(field.key);
@@ -828,6 +830,20 @@ export function applyWorkflowValues(
     step = transition.step;
   }
   return { updated, transition: { step, state } };
+}
+
+function shouldPreserveSpecificBusinessType(currentValue: string | undefined, nextValue: string, rawInput: string): boolean {
+  if (!currentValue?.trim() || currentValue.trim().toLowerCase() === nextValue.trim().toLowerCase()) return false;
+  const explicitCorrection = /\b(?:actually|rather|instead|correction|i mean|change(?:d)?|switch(?:ing)?|no longer|not a|we(?:'re| are) now|i(?:'m| am) now)\b/i.test(rawInput);
+  if (explicitCorrection) return false;
+  const specificity = (value: string): number => {
+    const normalized = value.toLowerCase();
+    if (/barber/.test(normalized) || /beauty\s+studio/.test(normalized)) return 3;
+    if (/small\s+salon/.test(normalized)) return 2;
+    if (/salon|spa/.test(normalized)) return 1;
+    return 0;
+  };
+  return specificity(currentValue) > specificity(nextValue);
 }
 
 export function transitionWorkflow(action: ActionFlow, state: ConversationActionState, completedStepId?: string): WorkflowTransition {

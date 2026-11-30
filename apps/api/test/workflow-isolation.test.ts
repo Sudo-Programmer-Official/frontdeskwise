@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ActionFlow } from "../src/action-flows.js";
-import { validateWorkflowTenantIsolation } from "../src/workflow-isolation.js";
+import { tenantScopedActions, validateWorkflowTenantIsolation } from "../src/workflow-isolation.js";
 import { validateWorkflowTenantContext } from "../../web/src/workflow-tenant-context.ts";
 
 function action(overrides: Partial<ActionFlow> = {}): ActionFlow {
@@ -217,6 +217,25 @@ test("stale-version rebasing does not allow a different business context", () =>
     allowStaleContextVersion: true,
   });
   assert.deepEqual(result, { ok: false, code: "context_mismatch", identifier: "other-business" });
+});
+
+test("runtime action lists cannot render a sibling business action", () => {
+  const scoped = tenantScopedActions([
+    action({ id: "british-swim-action", key: "enroll_child", businessId: "british-swim", organizationId: "org-1", name: "Find the right swim lesson" }),
+    action({ id: "huddle-action", key: "request_demo", businessId: "huddle-mate", organizationId: "org-1", name: "Try HuddleMate Free" }),
+    action({ id: "wrong-org-action", key: "contact_team", businessId: "huddle-mate", organizationId: "org-2", name: "Contact another tenant" }),
+  ], "huddle-mate", "org-1");
+
+  assert.deepEqual(scoped.map((candidate) => candidate.id), ["huddle-action"]);
+  assert.equal(scoped[0]?.businessId, "huddle-mate");
+  assert.equal(scoped[0]?.organizationId, "org-1");
+});
+
+test("legacy actions without tenant metadata are adopted only by the active business", () => {
+  const scoped = tenantScopedActions([action({ businessId: undefined, organizationId: undefined })], "salonflow-business", "org-1");
+  assert.equal(scoped.length, 1);
+  assert.equal(scoped[0]?.businessId, "salonflow-business");
+  assert.equal(scoped[0]?.organizationId, "org-1");
 });
 
 test("organization drift is distinct from sibling-business contamination", () => {

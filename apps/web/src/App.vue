@@ -70,8 +70,7 @@ import {
   AuthSessionExpiredError,
   type AuthSnapshot,
 } from "./auth/firebase";
-import AppFeedback, { type AppToast, type AppToastKind } from "./AppFeedback.vue";
-import LandingVideo from "./components/LandingVideo.vue";
+import type { AppToast, AppToastKind } from "./AppFeedback.vue";
 import type { SupportCase as SupportCaseRecord, SupportCaseCategory, SupportContext } from "./components/SupportCenter.vue";
 import type { WorkflowBusinessContext } from "./workflow-generator.js";
 import {
@@ -115,6 +114,8 @@ import {
 // largest editor, analytics, and support bundles and are only needed after the
 // owner navigates to the corresponding route.
 const AgentExperience = defineAsyncComponent(() => import("./AgentExperience.vue"));
+const AppFeedback = defineAsyncComponent(() => import("./AppFeedback.vue"));
+const LandingVideo = defineAsyncComponent(() => import("./components/LandingVideo.vue"));
 const MarketingPage = defineAsyncComponent(() => import("./MarketingPage.vue"));
 const LegalPage = defineAsyncComponent(() => import("./LegalPage.vue"));
 const PartnerPortal = defineAsyncComponent(() => import("./PartnerPortal.vue"));
@@ -807,12 +808,12 @@ interface WorkspacePayload {
   onboarding?: OnboardingValidation;
   publishing?: AgentPublishing;
   publishedAt?: string | null;
-  knowledge?: { sourceCount: number; chunkCount: number; meaningfulChunkCount?: number; openGaps: number; qnaCount?: number; verifiedQnaCount?: number; conflictedQnaCount?: number; pendingSources?: number; failedSources?: number; status?: string; indexed?: boolean; semantic?: { status: string; retrievalMode: string; model: string; dimensions: number; totalChunks: number; embeddedChunks: number; pendingChunks: number; coveragePercent: number; providerStatus: string; providerReason: string | null }; sources?: WorkspaceSource[]; readiness?: { score: number; sources: number; chunks: number; meaningfulChunks?: number; embeddedChunks?: number; embeddingCoveragePercent?: number; semanticSearchStatus?: string; openGaps: number; pendingSources?: number; failedSources?: number } };
+  knowledge?: { sourceCount: number; chunkCount: number; meaningfulChunkCount?: number; openGaps: number; qnaCount?: number; verifiedQnaCount?: number; conflictedQnaCount?: number; pendingSources?: number; failedSources?: number; status?: string; indexed?: boolean; semantic?: { status: string; retrievalMode: string; model: string; dimensions: number; totalChunks: number; embeddedChunks: number; pendingChunks: number; coveragePercent: number; providerStatus: string; providerReason: string | null }; sources?: WorkspaceSource[]; criticalKnowledge?: { applicable: boolean; category: string; needsAttention: boolean; missing: string[]; detectedUnverified: string[]; checks: Array<{ key: string; label: string; status: "verified" | "detected_unverified" | "missing"; detail: string }> }; readiness?: { score: number; sources: number; chunks: number; meaningfulChunks?: number; embeddedChunks?: number; embeddingCoveragePercent?: number; semanticSearchStatus?: string; openGaps: number; pendingSources?: number; failedSources?: number; criticalKnowledge?: NonNullable<WorkspacePayload["knowledge"]>["criticalKnowledge"] } };
   workflowContext?: WorkflowBusinessContext;
   stats?: WorkspaceStats;
 }
 
-type SetupStepId = "domain_verified" | "knowledge_ready" | "agent_tested" | "widget_installed" | "agent_published";
+type SetupStepId = "domain_verified" | "knowledge_ready" | "actions_reviewed" | "primary_action_approved" | "workflow_generated" | "agent_tested" | "widget_installed" | "agent_published";
 type GuidanceTarget = "integrations" | "actions" | "knowledge" | "agent" | "test" | "overview";
 
 interface AgentCapability {
@@ -1710,7 +1711,7 @@ const recommendedPrimaryAction = computed(() => visibleActionFlows.value.find((a
 const daycareWorkspace = computed(() => /daycare|childcare|preschool|nursery|daycarespots/i.test(`${businessName.value} ${websiteUrl.value} ${actionFlows.value.map((action) => `${action.name} ${action.description}`).join(" ")}`));
 const actionRecommendationOrder = computed(() => daycareWorkspace.value
   ? ["find_daycare", "claim_daycare", "contact_team", "capture_lead"]
-  : ["enroll_child", "book_tour", "book_appointment", "request_quote", "schedule_consultation", "capture_lead", "contact_team"]);
+  : ["request_demo", "business_fit", "enroll_child", "book_tour", "book_appointment", "request_quote", "schedule_consultation", "contact_team", "capture_lead"]);
 
 function actionHasOwnerApproval(action: ActionFlow): boolean {
   return Boolean(
@@ -1722,14 +1723,19 @@ function actionHasOwnerApproval(action: ActionFlow): boolean {
 }
 
 const recommendedActionFlows = computed(() => {
-  const pending = visibleActionFlows.value.filter((action) => !actionHasOwnerApproval(action));
+  const pending = visibleActionFlows.value
+    .filter((action) => !actionHasOwnerApproval(action))
+    .filter((action) => !(action.key === "call_business" && !/tel:/i.test(`${action.destination?.url ?? ""} ${action.completion.linkUrl ?? ""}`)));
   const order = actionRecommendationOrder.value;
   const score = (action: ActionFlow) => {
     const preferredIndex = order.indexOf(action.key);
     const preferredScore = preferredIndex >= 0 ? 1_000 - preferredIndex * 20 : 0;
+    const actionText = `${action.name} ${action.description} ${action.completion.linkLabel ?? ""} ${action.destination?.label ?? ""}`;
     const evidenceScore = action.origin === "discovered" ? 120 : 0;
+    const conversionScore = /\b(try|start|free|trial|demo)\b/i.test(actionText) ? 260 : 0;
+    const unsupportedCallPenalty = action.key === "call_business" && !/tel:/i.test(`${action.destination?.url ?? ""} ${action.completion.linkUrl ?? ""}`) ? -180 : 0;
     const confidenceScore = Math.round((action.confidence ?? 0) * 20);
-    return preferredScore + evidenceScore + confidenceScore;
+    return preferredScore + evidenceScore + conversionScore + unsupportedCallPenalty + confidenceScore;
   };
   return [...pending].sort((left, right) => score(right) - score(left)).slice(0, daycareWorkspace.value ? 4 : 5);
 });
@@ -2251,6 +2257,10 @@ const readinessScore = computed(() => {
 const semanticSearchHealthy = computed(() => workspaceKnowledge.value?.semantic?.status === "SEMANTIC_SEARCH_HEALTHY");
 const semanticSearchLabel = computed(() => semanticSearchHealthy.value ? "Semantic search ready" : workspaceKnowledge.value?.semantic?.status === "EMBEDDING_CONFIGURATION_ERROR" ? "Embedding configuration needs attention" : workspaceKnowledge.value?.semantic?.status === "EMBEDDING_BACKLOG" ? "Embeddings processing" : "Full-text fallback active");
 const knowledgeSourcesNeedAttention = computed(() => Boolean((workspaceKnowledge.value?.pendingSources ?? 0) + (workspaceKnowledge.value?.failedSources ?? 0)));
+const criticalKnowledge = computed(() => workspaceKnowledge.value?.criticalKnowledge ?? null);
+const criticalKnowledgeNeedsAttention = computed(() => Boolean(criticalKnowledge.value?.applicable && criticalKnowledge.value.needsAttention));
+const criticalPricingCheck = computed(() => criticalKnowledge.value?.checks.find((check) => check.key === "pricing") ?? null);
+const criticalChecksNeedingAttention = computed(() => (criticalKnowledge.value?.checks ?? []).filter((check) => check.status !== "verified" && check.key !== "pricing"));
 const onboardingNeedsAttention = computed(() => workspaceOnboarding.value?.status === "needs_attention");
 const onboardingReasonLabel = computed(() => workspaceOnboarding.value?.code ? formatLabel(workspaceOnboarding.value.code) : "Website validation");
 const knowledgeCoverage = computed(() => workspaceOnboarding.value?.crawlCoverage ?? null);
@@ -2558,9 +2568,12 @@ const setupCardContent = computed(() => {
   const content: Record<SetupStepId, { eyebrow: string; title: string; description: string; action: string }> = {
     domain_verified: { eyebrow: "Needs attention", title: "Verify your website", description: "Verify ownership before installing the live widget.", action: "Verify website" },
     knowledge_ready: { eyebrow: "Next step", title: "Review your knowledge", description: "Make sure your assistant has reliable information.", action: "Review knowledge" },
+    actions_reviewed: { eyebrow: "Next step", title: "Review your Actions", description: "Approve the customer outcomes your assistant should support.", action: "Review Actions" },
+    primary_action_approved: { eyebrow: "Next step", title: "Approve a primary Action", description: "Choose the outcome FrontDeskWise should recommend first.", action: "Choose primary Action" },
+    workflow_generated: { eyebrow: "Next step", title: "Generate a Workflow", description: "Turn the approved outcome into a guided customer journey.", action: "Generate Workflow" },
     agent_tested: { eyebrow: "Next step", title: "Test your assistant", description: "Ask representative customer questions before going live.", action: "Test assistant" },
     widget_installed: { eyebrow: "Next step", title: "Install the widget", description: "Add FrontDeskWise to your website.", action: "Install widget" },
-    agent_published: { eyebrow: "Ready to go live", title: "Publish your AI front desk", description: "Everything is connected. Make the front desk live.", action: "Publish AI front desk" },
+    agent_published: { eyebrow: "Ready to go live", title: "Go live with your AI front desk", description: "Everything is connected. Make the front desk live.", action: "Go live" },
   };
   return content[nextSetupStep.value];
 });
@@ -2570,6 +2583,7 @@ const workspaceAttention = computed(() => {
   if (ownershipVerification.value && ownershipVerification.value.status !== "verified") return { label: "Verify website ownership", action: "verification" as const };
   if ((workspaceKnowledge.value?.failedSources ?? 0) > 0) return { label: "Review failed knowledge sources", action: "knowledge" as const };
   if ((workspaceKnowledge.value?.pendingSources ?? 0) > 0) return { label: "Knowledge is still processing", action: "knowledge" as const };
+  if (criticalKnowledgeNeedsAttention.value) return { label: "Review critical business facts", action: "knowledge" as const };
   return null;
 });
 const workspaceSelection = computed({
@@ -2897,6 +2911,14 @@ function openSetupStep(step: SetupStepId | null) {
   }
   if (step === "knowledge_ready") {
     navigateToWorkspaceView("knowledge");
+    return;
+  }
+  if (step === "actions_reviewed" || step === "primary_action_approved") {
+    navigateToWorkspaceView("actions");
+    return;
+  }
+  if (step === "workflow_generated") {
+    openAgentWorkflow();
     return;
   }
   selectAgentTab(step === "agent_tested" ? "test" : "install");
@@ -6024,6 +6046,8 @@ function actionPrimarySetupHint(action: ActionFlow): string {
 }
 
 function actionRecommendationReason(action: ActionFlow): string {
+  if (action.key === "request_demo" && /\b(try|free|trial)\b/i.test(`${action.name} ${action.completion.linkLabel ?? ""}`)) return "This is the clearest conversion path found in the website CTA.";
+  if (action.key === "business_fit") return "A focused use-case conversation helps visitors understand how the product fits their business before they talk to the team.";
   if (daycareWorkspace.value && action.key === "find_daycare") return "Your Business Brain points to a parent-facing daycare search as the clearest first outcome.";
   if (daycareWorkspace.value && action.key === "claim_daycare") return "Your website also serves daycare providers who need to claim or create a listing.";
   if (action.origin === "discovered" && action.sourceLabel) return `Suggested from the website signal “${action.sourceLabel}”.`;
@@ -9587,7 +9611,7 @@ function startMarketingDemo() {
             </div>
             <div class="dashboard-grid">
               <article class="panel chart-panel"><div class="panel-heading"><div><h2>Conversations & leads</h2><p>Last 30 days · live records</p></div><div class="legend"><span><i class="blue-dot"></i> Conversations</span><span><i class="orange-dot"></i> Leads</span></div></div><div v-if="workspaceStats?.trend?.length" class="live-chart" aria-label="Conversations and leads trend"><div v-for="point in workspaceStats.trend" :key="point.label" class="live-chart-column"><div class="live-chart-bars"><span class="live-bar blue" :style="{ height: `${point.conversations / chartMax * 100}%` }"></span><span class="live-bar orange" :style="{ height: `${point.leads / chartMax * 100}%` }"></span></div><small>{{ point.label }}</small></div></div><div v-else class="diagnostics-empty">No activity recorded yet.</div></article>
-              <article class="panel readiness-panel"><div class="panel-heading"><div><h2>Knowledge readiness</h2><p>Indexed content, semantic coverage, and open gaps</p></div><strong class="readiness-score">{{ readinessScore }}%</strong></div><div class="readiness-ring" :style="{ background: `conic-gradient(#7256c9 0deg ${readinessScore * 3.6}deg, #edf0f6 ${readinessScore * 3.6}deg 360deg)` }"><div><strong>{{ readinessScore }}</strong><span>/100</span></div></div><div class="readiness-list"><div><span :class="workspaceKnowledge?.indexed ? 'check' : 'warning'">{{ workspaceKnowledge?.indexed ? '✓' : '!' }}</span> Website indexed <strong>{{ workspaceKnowledge?.sourceCount ?? 0 }} sources</strong></div><div><span :class="semanticSearchHealthy ? 'check' : 'warning'">{{ semanticSearchHealthy ? '✓' : '!' }}</span> Semantic embeddings <strong>{{ workspaceKnowledge?.semantic?.coveragePercent ?? 0 }}%</strong></div><div><span :class="workspaceStats?.unansweredQuestions ? 'warning' : 'check'">{{ workspaceStats?.unansweredQuestions ? '!' : '✓' }}</span> Open answer gaps <strong>{{ workspaceStats?.unansweredQuestions ?? 0 }}</strong></div><div><span class="check">✓</span> Retrieval mode <strong>{{ semanticSearchLabel }}</strong></div></div></article>
+              <article class="panel readiness-panel"><div class="panel-heading"><div><h2>Knowledge readiness</h2><p>Indexed content, semantic coverage, and open gaps</p></div><strong class="readiness-score">{{ readinessScore }}%</strong></div><div class="readiness-ring" :style="{ background: `conic-gradient(#7256c9 0deg ${readinessScore * 3.6}deg, #edf0f6 ${readinessScore * 3.6}deg 360deg)` }"><div><strong>{{ readinessScore }}</strong><span>/100</span></div></div><div class="readiness-list"><div><span :class="workspaceKnowledge?.indexed ? 'check' : 'warning'">{{ workspaceKnowledge?.indexed ? '✓' : '!' }}</span> Website indexed <strong>{{ workspaceKnowledge?.sourceCount ?? 0 }} sources</strong></div><div><span :class="semanticSearchHealthy ? 'check' : 'warning'">{{ semanticSearchHealthy ? '✓' : '!' }}</span> Semantic embeddings <strong>{{ workspaceKnowledge?.semantic?.coveragePercent ?? 0 }}%</strong></div><div v-if="criticalKnowledge?.applicable"><span :class="criticalPricingCheck?.status === 'verified' ? 'check' : 'warning'">{{ criticalPricingCheck?.status === 'verified' ? '✓' : '!' }}</span> Pricing facts <strong>{{ criticalPricingCheck?.status === 'verified' ? 'Verified' : 'Needs attention' }}</strong></div><div><span :class="workspaceStats?.unansweredQuestions ? 'warning' : 'check'">{{ workspaceStats?.unansweredQuestions ? '!' : '✓' }}</span> Open answer gaps <strong>{{ workspaceStats?.unansweredQuestions ?? 0 }}</strong></div><div><span class="check">✓</span> Retrieval mode <strong>{{ semanticSearchLabel }}</strong></div></div></article>
             </div>
             <article class="panel evaluation-panel">
               <div class="panel-heading">
@@ -9708,7 +9732,9 @@ function startMarketingDemo() {
               <button v-if="knowledgeSourcesNeedAttention" class="knowledge-warning-row" type="button" @click="knowledgeTab = 'sources'"><span class="knowledge-warning-icon">!</span><span><strong>{{ (workspaceKnowledge?.pendingSources ?? 0) + (workspaceKnowledge?.failedSources ?? 0) }} source{{ ((workspaceKnowledge?.pendingSources ?? 0) + (workspaceKnowledge?.failedSources ?? 0)) === 1 ? '' : 's' }} {{ ((workspaceKnowledge?.pendingSources ?? 0) + (workspaceKnowledge?.failedSources ?? 0)) === 1 ? 'needs' : 'need' }} attention</strong><small>Review the source status before your next test.</small></span><span>Review source <ArrowRight :size="14" :stroke-width="1.8" aria-hidden="true" /></span></button>
               <button v-if="knowledgeSourcesNeedAttention" class="knowledge-warning-row" type="button" @click="knowledgeTab = 'sources'"><span class="knowledge-warning-icon">!</span><span><strong>{{ (workspaceKnowledge?.pendingSources ?? 0) + (workspaceKnowledge?.failedSources ?? 0) }} source{{ ((workspaceKnowledge?.pendingSources ?? 0) + (workspaceKnowledge?.failedSources ?? 0)) === 1 ? '' : 's' }} {{ ((workspaceKnowledge?.pendingSources ?? 0) + (workspaceKnowledge?.failedSources ?? 0)) === 1 ? 'needs' : 'need' }} attention</strong><small>Review the source status before your next test.</small></span><span>View issues <ArrowRight :size="14" :stroke-width="1.8" aria-hidden="true" /></span></button>
               <button v-if="knowledgeCoverageNeedsAttention" class="knowledge-warning-row" type="button" @click="knowledgeTab = 'quality'"><span class="knowledge-warning-icon">!</span><span><strong>Partial knowledge — {{ knowledgeCoverage?.successfulPages ?? 0 }} page{{ (knowledgeCoverage?.successfulPages ?? 0) === 1 ? '' : 's' }} captured, {{ knowledgeCoverage?.discoveredUrls ?? 0 }} public pages detected</strong><small>FrontDeskWise found more pages on this website but hasn’t indexed them yet.</small></span><span>View crawl details <ArrowRight :size="14" :stroke-width="1.8" aria-hidden="true" /></span></button>
-              <div class="knowledge-next-step"><div><p class="eyebrow">Next best action</p><strong>{{ knowledgeHasOpenGaps ? 'Answer the questions visitors ask most.' : knowledgeSourcesNeedAttention ? 'Review the source that needs attention.' : knowledgeCoverageNeedsAttention ? 'Finish indexing the public website.' : 'Test a representative customer question.' }}</strong><small>{{ knowledgeHasOpenGaps ? `${knowledgeGapCounts.open} open answer gap${knowledgeGapCounts.open === 1 ? '' : 's'} are ready for review.` : knowledgeCoverageNeedsAttention ? 'Review crawl coverage before treating website knowledge as complete.' : 'Keep the path from source to answer easy to verify.' }}</small></div><button class="text-button" type="button" @click="knowledgeHasOpenGaps ? reviewKnowledgeGaps() : knowledgeCoverageNeedsAttention ? (knowledgeTab = 'quality') : openAgentTest()">{{ knowledgeHasOpenGaps ? 'Review answer gaps →' : knowledgeCoverageNeedsAttention ? 'View crawl details →' : 'Test assistant →' }}</button></div>
+              <button v-if="criticalPricingCheck && criticalPricingCheck.status !== 'verified'" class="knowledge-warning-row" type="button" @click="knowledgeTab = 'quality'"><span class="knowledge-warning-icon">!</span><span><strong>Pricing page needs attention</strong><small>{{ criticalPricingCheck.detail }}</small></span><span>Review pricing <ArrowRight :size="14" :stroke-width="1.8" aria-hidden="true" /></span></button>
+              <button v-for="check in criticalChecksNeedingAttention" :key="`critical-${check.key}`" class="knowledge-warning-row" type="button" @click="knowledgeTab = 'quality'"><span class="knowledge-warning-icon">!</span><span><strong>{{ check.label }} needs attention</strong><small>{{ check.detail }}</small></span><span>Review fact <ArrowRight :size="14" :stroke-width="1.8" aria-hidden="true" /></span></button>
+              <div class="knowledge-next-step"><div><p class="eyebrow">Next best action</p><strong>{{ criticalKnowledgeNeedsAttention ? 'Verify the critical facts your assistant will say out loud.' : knowledgeHasOpenGaps ? 'Answer the questions visitors ask most.' : knowledgeSourcesNeedAttention ? 'Review the source that needs attention.' : knowledgeCoverageNeedsAttention ? 'Finish indexing the public website.' : 'Test a representative customer question.' }}</strong><small>{{ criticalKnowledgeNeedsAttention ? 'Pricing, CTA, capability, platform, and contact claims need explicit review.' : knowledgeHasOpenGaps ? `${knowledgeGapCounts.open} open answer gap${knowledgeGapCounts.open === 1 ? '' : 's'} are ready for review.` : knowledgeCoverageNeedsAttention ? 'Review crawl coverage before treating website knowledge as complete.' : 'Keep the path from source to answer easy to verify.' }}</small></div><button class="text-button" type="button" @click="criticalKnowledgeNeedsAttention ? (knowledgeTab = 'quality') : knowledgeHasOpenGaps ? reviewKnowledgeGaps() : knowledgeCoverageNeedsAttention ? (knowledgeTab = 'quality') : openAgentTest()">{{ criticalKnowledgeNeedsAttention ? 'Review critical facts →' : knowledgeHasOpenGaps ? 'Review answer gaps →' : knowledgeCoverageNeedsAttention ? 'View crawl details →' : 'Test assistant →' }}</button></div>
             </section>
 
             <section v-else-if="knowledgeTab === 'sources'" class="knowledge-tab-content" aria-labelledby="knowledge-sources-heading">

@@ -257,6 +257,82 @@
           }
         }
       ]
+    },
+    {
+      "key": "daycarespots",
+      "turns": [
+        {
+          "id": "daycare-hours",
+          "message": "What are your hours?",
+          "expected": {
+            "route": "GENERAL_QUESTION",
+            "extractedFields": [],
+            "stateAfter": {},
+            "providerCall": null,
+            "nextBestAction": null,
+            "cta": null,
+            "handoffState": "AI_ACTIVE",
+            "responseClass": "knowledge_answer"
+          }
+        }
+      ]
+    },
+    {
+      "key": "huddlemate",
+      "turns": [
+        {
+          "id": "huddle-hours",
+          "message": "What are your hours?",
+          "expected": {
+            "route": "GENERAL_QUESTION",
+            "extractedFields": [],
+            "stateAfter": {},
+            "providerCall": null,
+            "nextBestAction": null,
+            "cta": null,
+            "handoffState": "AI_ACTIVE",
+            "responseClass": "knowledge_answer"
+          }
+        }
+      ]
+    },
+    {
+      "key": "munchkin-town",
+      "turns": [
+        {
+          "id": "munchkin-hours",
+          "message": "What are your hours?",
+          "expected": {
+            "route": "GENERAL_QUESTION",
+            "extractedFields": [],
+            "stateAfter": {},
+            "providerCall": null,
+            "nextBestAction": null,
+            "cta": null,
+            "handoffState": "AI_ACTIVE",
+            "responseClass": "knowledge_answer"
+          }
+        }
+      ]
+    },
+    {
+      "key": "bay-breeze-air",
+      "turns": [
+        {
+          "id": "bay-breeze-hours",
+          "message": "What are your hours?",
+          "expected": {
+            "route": "GENERAL_QUESTION",
+            "extractedFields": [],
+            "stateAfter": {},
+            "providerCall": null,
+            "nextBestAction": null,
+            "cta": null,
+            "handoffState": "AI_ACTIVE",
+            "responseClass": "knowledge_answer"
+          }
+        }
+      ]
     }
   ]
 }

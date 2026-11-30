@@ -1,14 +1,18 @@
 import "dotenv/config";
 import { jackrabbitProviderFromEnv } from "./jackrabbit-provider.js";
 
-const provider = jackrabbitProviderFromEnv();
-const organization = await provider.verifyConnection();
-const options = await provider.findClassOptions({
-  name: process.env.FRONTDESKWISE_JACKRABBIT_CLASS_NAME ?? "Turtle 2",
-  location: process.env.FRONTDESKWISE_JACKRABBIT_LOCATION ?? "Largo",
-});
-const registrationBaseUrl = process.env.FRONTDESKWISE_JACKRABBIT_REGISTRATION_BASE_URL;
-const registrationClassIdParam = process.env.FRONTDESKWISE_JACKRABBIT_CLASS_ID_PARAM ?? "classId";
+if (!process.env.FRONTDESKWISE_JACKRABBIT_API_TOKEN?.trim()) {
+  console.error(JSON.stringify({ status: "SKIPPED_REQUIRED", required: ["FRONTDESKWISE_JACKRABBIT_API_TOKEN"] }));
+  process.exitCode = 1;
+} else {
+  const provider = jackrabbitProviderFromEnv();
+  const organization = await provider.verifyConnection();
+  const options = await provider.findClassOptions({
+    name: process.env.FRONTDESKWISE_JACKRABBIT_CLASS_NAME ?? "Turtle 2",
+    location: process.env.FRONTDESKWISE_JACKRABBIT_LOCATION ?? "Largo",
+  });
+  const registrationBaseUrl = process.env.FRONTDESKWISE_JACKRABBIT_REGISTRATION_BASE_URL;
+  const registrationClassIdParam = process.env.FRONTDESKWISE_JACKRABBIT_CLASS_ID_PARAM ?? "classId";
 
 console.log(JSON.stringify({
   organization: { id: organization.id, name: organization.name },
@@ -43,4 +47,5 @@ console.log(JSON.stringify({
 if (!options.length) {
   console.error("No matching Jackrabbit class options were found");
   process.exitCode = 1;
+}
 }

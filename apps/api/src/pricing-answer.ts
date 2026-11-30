@@ -1,0 +1,113 @@
+export type PricingFactLike = {
+  sourceId?: string | null;
+  subject?: string | null;
+  predicate?: string | null;
+  valueText?: string | null;
+  value?: unknown;
+};
+
+export type DeterministicPricingPlan = {
+  name: string;
+  price: string;
+  fact: PricingFactLike;
+};
+
+export type DeterministicPricingResult = {
+  answer: string;
+  plans: DeterministicPricingPlan[];
+  startingPrice: string;
+  facts: PricingFactLike[];
+};
+
+const pricePattern = /([$€£]|USD|EUR|GBP)?\s*([\d,]+(?:\.\d{1,2})?)\s*(?:\/\s*(month|mo|year|yr)|per\s+(month|mo|year|yr))?/i;
+const genericPlanLabel = /^(?:starting|base|lowest|best|monthly|annual|yearly|subscription|pricing|price|plan|from|fuller|fuller\s+system|complete\s+system|starting\s+price)(?:\s+(?:price|plan|system|tier))?$/i;
+
+function factText(fact: PricingFactLike): string {
+  return [fact.subject, fact.predicate, fact.valueText]
+    .filter((value): value is string => typeof value === "string" && value.trim().length > 0)
+    .join(" ")
+    .trim();
+}
+
+function priceFromFact(fact: PricingFactLike): { amount: number; formatted: string } | null {
+  const text = factText(fact);
+  const match = pricePattern.exec(text);
+  if (!match) return null;
+  const amount = Number(match[2].replace(/,/g, ""));
+  if (!Number.isFinite(amount)) return null;
+  const currency = match[1]?.toUpperCase() === "EUR" ? "€" : match[1]?.toUpperCase() === "GBP" ? "£" : "$";
+  const period = match[3] ?? match[4] ?? "month";
+  const normalizedPeriod = /^mo/i.test(period) ? "month" : /^yr/i.test(period) ? "year" : period.toLowerCase();
+  const amountText = Number.isInteger(amount) ? String(amount) : amount.toFixed(2).replace(/0+$/, "").replace(/\.$/, "");
+  return { amount, formatted: `${currency}${amountText}/${normalizedPeriod}` };
+}
+
+function planNameFromFact(fact: PricingFactLike): string | null {
+  const subject = typeof fact.subject === "string" ? fact.subject.trim() : "";
+  if (subject && !genericPlanLabel.test(subject)) return subject;
+
+  const valueText = typeof fact.valueText === "string" ? fact.valueText.trim() : "";
+  const labeledValue = /^(.*?)\s*(?:—|–|-|:)\s*(?:[$€£]|USD|EUR|GBP)\s*[\d,]+/i.exec(valueText)?.[1]?.trim();
+  return labeledValue && !genericPlanLabel.test(labeledValue) ? labeledValue : null;
+}
+
+function uniquePlans(plans: DeterministicPricingPlan[]): DeterministicPricingPlan[] {
+  const seen = new Set<string>();
+  return plans.filter((plan) => {
+    const key = `${plan.name.toLowerCase()}|${plan.price.toLowerCase()}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+function joinPlans(plans: DeterministicPricingPlan[]): string {
+  const rendered = plans.map((plan) => `${plan.name} at ${plan.price}`);
+  if (rendered.length <= 1) return rendered[0] ?? "";
+  if (rendered.length === 2) return rendered.join(" and ");
+  return `${rendered.slice(0, -1).join(", ")}, and ${rendered.at(-1)}`;
+}
+
+/**
+ * Render verified pricing facts without allowing raw fact labels to become
+ * customer-facing prose. The caller remains responsible for supplying only
+ * verified, business-scoped facts.
+ */
+export function renderDeterministicPricingAnswer(
+  businessName: string,
+  facts: PricingFactLike[],
+  question = "",
+): DeterministicPricingResult | null {
+  const pricedFacts = facts
+    .map((fact) => ({ fact, price: priceFromFact(fact), name: planNameFromFact(fact) }))
+    .filter((item): item is { fact: PricingFactLike; price: { amount: number; formatted: string }; name: string | null } => Boolean(item.price));
+  if (!pricedFacts.length) return null;
+
+  const plans = uniquePlans(
+    pricedFacts
+      .filter((item): item is typeof item & { name: string } => Boolean(item.name))
+      .map((item) => ({ name: item.name, price: item.price.formatted, fact: item.fact }))
+      .sort((left, right) => {
+        const leftAmount = priceFromFact(left.fact)?.amount ?? Number.POSITIVE_INFINITY;
+        const rightAmount = priceFromFact(right.fact)?.amount ?? Number.POSITIVE_INFINITY;
+        return leftAmount - rightAmount;
+      }),
+  );
+  const lowest = [...pricedFacts].sort((left, right) => left.price.amount - right.price.amount)[0];
+  if (!lowest) return null;
+
+  const requestedPlan = plans.find((plan) => plan.name.length > 1 && question.toLowerCase().includes(plan.name.toLowerCase()));
+  const asksForLowest = /\b(?:cheapest|lowest(?:-priced)?|least expensive|most affordable)\b/i.test(question);
+  const answer = requestedPlan
+    ? `${requestedPlan.name} costs ${requestedPlan.price}.`
+    : plans.length >= 2 && !asksForLowest
+      ? `${businessName} has ${plans.length === 3 ? "three" : plans.length} plans: ${joinPlans(plans)}.`
+      : `${businessName} starts at ${lowest.price.formatted}.`;
+
+  return {
+    answer,
+    plans,
+    startingPrice: lowest.price.formatted,
+    facts: pricedFacts.map((item) => item.fact),
+  };
+}

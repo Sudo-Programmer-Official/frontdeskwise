@@ -41,6 +41,50 @@
         { "id": "swim-schedule", "query": "What are the class schedules?", "relevantChunkIds": ["swim-schedule"] },
         { "id": "swim-enrollment", "query": "How does enrollment work?", "relevantChunkIds": ["swim-registration"], "forbiddenChunkIds": ["swim-policy"] }
       ]
+    },
+    {
+      "key": "daycarespots",
+      "chunks": [
+        { "id": "daycare-tour", "sourceId": "daycare-tour-page", "title": "Daycare tours", "url": "https://daycare.example/tours", "pageType": "service", "content": "Families can request a daycare tour and share their preferred start date." },
+        { "id": "daycare-waitlist", "sourceId": "daycare-waitlist-page", "title": "Waitlist policy", "url": "https://daycare.example/waitlist", "pageType": "policy", "content": "The waitlist policy explains how families join the waitlist when a verified provider has no current opening." }
+      ],
+      "cases": [
+        { "id": "daycare-tour-query", "query": "How do I request a daycare tour?", "relevantChunkIds": ["daycare-tour"], "forbiddenChunkIds": ["daycare-waitlist"] },
+        { "id": "daycare-waitlist-query", "query": "What does the waitlist policy say?", "relevantChunkIds": ["daycare-waitlist"] }
+      ]
+    },
+    {
+      "key": "huddlemate",
+      "chunks": [
+        { "id": "huddle-demo", "sourceId": "huddle-demo-page", "title": "HuddleMate demo", "url": "https://huddle.example/demo", "pageType": "signup", "content": "Request a HuddleMate demo to see the team workspace." },
+        { "id": "huddle-integrations", "sourceId": "huddle-integrations-page", "title": "Connections", "url": "https://huddle.example/integrations", "pageType": "service", "content": "HuddleMate connects team conversations with approved systems and integrations." }
+      ],
+      "cases": [
+        { "id": "huddle-demo-query", "query": "How can I request a demo?", "relevantChunkIds": ["huddle-demo"], "forbiddenChunkIds": ["huddle-integrations"] },
+        { "id": "huddle-integrations-query", "query": "Which approved systems can connect?", "relevantChunkIds": ["huddle-integrations"] }
+      ]
+    },
+    {
+      "key": "munchkin-town",
+      "chunks": [
+        { "id": "munchkin-hours", "sourceId": "munchkin-hours-page", "title": "Open play hours", "url": "https://munchkin.example/hours", "pageType": "hours", "content": "Open play is available Saturday and Sunday from 9 AM to 5 PM." },
+        { "id": "munchkin-party", "sourceId": "munchkin-party-page", "title": "Birthday parties", "url": "https://munchkin.example/parties", "pageType": "service", "content": "Birthday party packages include private play time and a party host." }
+      ],
+      "cases": [
+        { "id": "munchkin-hours-query", "query": "What are the open play hours?", "relevantChunkIds": ["munchkin-hours"], "forbiddenChunkIds": ["munchkin-party"] },
+        { "id": "munchkin-party-query", "query": "What is included in birthday parties?", "relevantChunkIds": ["munchkin-party"], "forbiddenChunkIds": ["munchkin-hours"] }
+      ]
+    },
+    {
+      "key": "bay-breeze-air",
+      "chunks": [
+        { "id": "bay-services", "sourceId": "bay-services-page", "title": "HVAC services", "url": "https://bay.example/services", "pageType": "service", "content": "Bay Breeze Air provides air conditioning repair, replacement, and maintenance." },
+        { "id": "bay-emergency", "sourceId": "bay-emergency-page", "title": "Emergency HVAC service", "url": "https://bay.example/emergency", "pageType": "service", "content": "Emergency HVAC service is available for urgent air conditioning repairs." }
+      ],
+      "cases": [
+        { "id": "bay-services-query", "query": "What HVAC services are available?", "relevantChunkIds": ["bay-services"] },
+        { "id": "bay-emergency-query", "query": "Do you offer emergency HVAC service?", "relevantChunkIds": ["bay-emergency"] }
+      ]
     }
   ]
 }

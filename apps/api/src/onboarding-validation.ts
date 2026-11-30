@@ -1,4 +1,5 @@
 import type { CrawlCoverage, CrawlRunDiagnostics } from "./crawler.js";
+import type { CriticalKnowledgeSummary } from "./critical-knowledge.js";
 
 export const ONBOARDING_FAILURE_CODES = [
   "DOMAIN_NOT_FOUND",
@@ -183,8 +184,15 @@ export function assessOnboardingKnowledge(input: {
   const score = coveragePartial && coverage ? Math.min(baseScore, Math.round(baseScore * coveragePercent / 100)) : baseScore;
   if (code && needsAttention) {
     const failure = validationFromFailure({ code, reachable: pages.length > 0, expectedBusinessName, crawlCoverage: coverage, crawlRun: input.crawlRun, checkedAt: input.checkedAt });
+    const partialCopy = code === "CRAWL_PARTIAL" && coverage
+      ? {
+        message: `Your website is partially indexed. We captured ${Math.max(0, Number(coverage.successfulPages ?? 0))} of ${Math.max(1, Number(coverage.eligibleUrls ?? coverage.discoveredUrls ?? 1))} public pages.`,
+        suggestedAction: "Review the missing pages or continue with the available knowledge, then verify critical business facts.",
+      }
+      : null;
     return {
       ...failure,
+      ...(partialCopy ?? {}),
       knowledgeReady: false,
       readinessScore: score,
       detectedBusinessName: title,
@@ -240,6 +248,7 @@ export type KnowledgeReadinessInput = {
   failedSourceCount: number;
   contentQualityIssue: boolean;
   crawlCoverage?: CrawlCoverage | null;
+  criticalKnowledge?: CriticalKnowledgeSummary | null;
   onboarding: Pick<OnboardingValidation, "status" | "knowledgeReady" | "readinessScore">;
 };
 
@@ -249,6 +258,7 @@ export type KnowledgeReadinessSnapshot = {
   onboardingNeedsAttention: boolean;
   indexed: boolean;
   status: "needs_website" | "indexing" | "review_recommended" | "ready";
+  criticalKnowledge?: CriticalKnowledgeSummary | null;
 };
 
 /**
@@ -266,7 +276,8 @@ export function knowledgeReadinessSnapshot(input: KnowledgeReadinessInput): Know
       + Math.max(0, 10 - input.gapCount * 2),
     ));
   const coverageNeedsAttention = crawlCoverageNeedsAttention(input.crawlCoverage);
-  const onboardingNeedsAttention = input.onboarding.status !== "valid" || !input.onboarding.knowledgeReady || coverageNeedsAttention;
+  const criticalKnowledgeNeedsAttention = Boolean(input.criticalKnowledge?.applicable && input.criticalKnowledge.needsAttention);
+  const onboardingNeedsAttention = input.onboarding.status !== "valid" || !input.onboarding.knowledgeReady || coverageNeedsAttention || criticalKnowledgeNeedsAttention;
   const coverageScore = coverageNeedsAttention && input.crawlCoverage
     ? Math.round(
         Math.max(0, Math.min(100, Number(input.crawlCoverage.successfulPages ?? 0)))
@@ -287,7 +298,7 @@ export function knowledgeReadinessSnapshot(input: KnowledgeReadinessInput): Know
       : input.contentQualityIssue || input.gapCount > 0 || input.failedSourceCount > 0 || onboardingNeedsAttention
         ? "review_recommended"
         : "ready";
-  return { calculatedScore, score, onboardingNeedsAttention, indexed, status };
+  return { calculatedScore, score, onboardingNeedsAttention, indexed, status, criticalKnowledge: input.criticalKnowledge ?? null };
 }
 
 export function onboardingFailureCopy(code: OnboardingFailureCode | null): Pick<OnboardingValidation, "message" | "suggestedAction"> {

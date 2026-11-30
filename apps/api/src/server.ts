@@ -11,6 +11,7 @@ import * as webpush from "web-push";
 import { createPoolFromEnv } from "./database.js";
 import { assertPublicUrl, CrawlError, crawlRunDiagnostics, crawlWebsite, inspectWebsiteEmbedPolicy, normalisePublicUrl, summarizeCrawlCoverage, websiteIdentityKey, type CrawledPage } from "./crawler.js";
 import { assessOnboardingKnowledge, crawlCoverageNeedsAttention, knowledgeReadinessSnapshot, onboardingFailureCopy, ONBOARDING_FAILURE_CODES, validationFromFailure, type OnboardingFailureCode, type OnboardingValidation } from "./onboarding-validation.js";
+import { criticalKnowledgeForBusiness, type CriticalKnowledgeSummary } from "./critical-knowledge.js";
 import { createRenderedPageAdapter } from "./rendered-crawler.js";
 import { chunkDocumentText, extractDocumentText } from "./document-ingestion.js";
 import { embedTexts, embeddingDimensions, embeddingModel, embeddingProviderHealth, embeddingsConfigured, probeEmbeddingProvider, vectorLiteral } from "./embeddings.js";
@@ -87,9 +88,12 @@ import {
 } from "./workflow-engine.js";
 import { recomputeWorkflowResume, type WorkflowResumePlan } from "./workflow-resume.js";
 import { planRecommendationMessage, planRecommendationPayload, recommendPlan, type PlanRecommendation } from "./workflow-plan.js";
+import { renderDeterministicPricingAnswer } from "./pricing-answer.js";
+import { renderWorkflowCapturedContext } from "./workflow-context-copy.js";
 import { nextTenantPublicationVersion, tenantPublicationHash, workflowConfigHash } from "./tenant-publication.js";
 import { findDuplicateWorkflowName, workflowNameForAction } from "./workflow-names.js";
 import { findCompatibleAction, projectActionCapability } from "./action-capabilities.js";
+import { actionsReviewComplete } from "./action-review.js";
 import { jackrabbitProviderForToken, type JackrabbitProvider } from "./jackrabbit-provider.js";
 import {
   answerabilityDecision,
@@ -240,6 +244,7 @@ import {
   BUSINESS_FACT_KINDS,
   BUSINESS_FACT_SOURCE_TYPES,
   businessFactSourceLabel,
+  factFreshnessScore,
   normalizeBusinessFact,
   resolveBusinessFacts,
   type BusinessFact,
@@ -261,7 +266,7 @@ import {
   type BusinessQnaStatus,
 } from "./business-qna.js";
 import { buildWorkflowContext } from "./workflow-context.js";
-import { validateWorkflowTenantIsolation, workflowIsolationMessage, type WorkflowIsolationResult } from "./workflow-isolation.js";
+import { tenantScopedActions, validateWorkflowTenantIsolation, workflowIsolationMessage, type WorkflowIsolationResult } from "./workflow-isolation.js";
 import { buildCanonicalBusinessModel, createBusinessContextSnapshot, type BusinessContextSnapshot } from "./business-context.js";
 import { preserveWorkflowGoal } from "./workflow-goal.js";
 import { extractWebsitePricingCandidates } from "./pricing-extraction.js";
@@ -1173,20 +1178,10 @@ const DEFAULT_FEATURE_FLAG_FALLBACKS: Record<string, boolean> = {
   [FEATURE_FLAG_RESPONSE_VALIDATION_SEMANTIC_VERIFIER]: true,
 };
 const DEMO_ACCESS_TTL_MS = 48 * 60 * 60 * 1_000;
-const INTERNAL_DEMO_SLUGS = new Set([
-  "british-swim-school-tampa-bay",
-  "munchkin-town",
-  "tampa-bay-family-dental",
-]);
-
 function invalidateBusinessRuntimeCache(businessId: string): void {
   for (const [slug, business] of businesses) {
     if (business.id === businessId) businesses.delete(slug);
   }
-}
-
-function isInternalDemoSlug(slug: string): boolean {
-  return INTERNAL_DEMO_SLUGS.has(slug);
 }
 
 function defaultQuickActions(businessName: string): WidgetQuickAction[] {
@@ -2643,6 +2638,8 @@ function actionFromRow(row: Record<string, unknown>): ActionFlow {
     origin: row.origin === "discovered" ? "discovered" as ActionOrigin : "configured" as ActionOrigin,
     lifecycleStatus: ["discovered", "needs_review", "approved", "active", "disabled"].includes(String(row.lifecycle_status)) ? String(row.lifecycle_status) as ActionLifecycleStatus : (row.enabled === false ? "disabled" : "active"),
     reviewReason: ["low_confidence", "unsafe_destination", "duplicate_action", "owner_override", "source_removed"].includes(String(row.review_reason)) ? String(row.review_reason) as ActionReviewReason : null,
+    reviewedAt: row.reviewed_at ? toIso(row.reviewed_at) : null,
+    reviewedBy: typeof row.reviewed_by_user_id === "string" ? row.reviewed_by_user_id : null,
     evidence: Array.isArray(row.evidence) ? row.evidence.filter((item): item is NonNullable<ActionFlow["evidence"]>[number] => Boolean(item && typeof item === "object")) as ActionFlow["evidence"] : [],
     confidence: Number(row.confidence ?? 0.5),
     enabled: row.enabled !== false,
@@ -2965,7 +2962,7 @@ function makeBusiness(input: {
 
   return {
     id: randomUUID(),
-    isInternalDemo: isInternalDemoSlug(input.slug),
+    isInternalDemo: false,
     name: input.name,
     slug: input.slug,
     vertical: "local_business",
@@ -3072,7 +3069,7 @@ function websitePricingFactsForBusiness(
   sources = business.sources,
   chunks = business.chunks,
 ): BusinessFact[] {
-  const trustedWebsite = business.ownershipStatus === "verified" || isInternalDemoSlug(business.slug);
+  const trustedWebsite = business.ownershipStatus === "verified";
   return extractWebsitePricingCandidates({
     sources: sources
       .filter((source) => source.contentType === "web_page")
@@ -3199,7 +3196,7 @@ async function replaceWebsiteSources(business: Business, pages: CrawledPage[]): 
     websiteContent,
     (key) => randomUUID(),
     pages.flatMap((page) => page.actionCandidates ?? []),
-  ).filter((action) => action.sourceUrl);
+  ).filter((action) => action.sourceUrl || action.sourceType === "system");
   const extractedKeys = new Set(extractedActions.map((action) => action.key));
   for (const extracted of extractedActions) {
     const existing = business.actions.find((action) => action.key === extracted.key);
@@ -3308,16 +3305,16 @@ async function replaceWebsiteSources(business: Business, pages: CrawledPage[]): 
 
 function seedDefaultBusiness(): Business {
   const text = [
-    "British Swim School Tampa Bay offers swim lessons for babies, toddlers, children, teens, and adults.",
+    "Example Swim School offers swim lessons for babies, toddlers, children, teens, and adults.",
     "Families can choose programs by age and swimming ability, including water safety, beginner lessons, and swim assessments.",
-    "Visit the Tampa Bay locations page to find classes, schedules, and current enrollment availability.",
+    "Visit the locations page to find classes, schedules, and current enrollment availability.",
     "Parents can request information or start enrollment through the website. A team member can help match each swimmer to the right program.",
   ].join(" ");
   const now = new Date().toISOString();
   const page = {
-    url: "https://britishswimschool.com/tampa-bay/",
-    canonicalUrl: "https://britishswimschool.com/tampa-bay/",
-    title: "British Swim School Tampa Bay",
+    url: "https://example.invalid/swim-school/",
+    canonicalUrl: "https://example.invalid/swim-school/",
+    title: "Example Swim School",
     contentHash: contentHash(text),
     pageType: "service",
     lastCrawledAt: now,
@@ -3328,9 +3325,9 @@ function seedDefaultBusiness(): Business {
     }],
   } satisfies CrawledPage;
   const business = makeBusiness({
-    name: "British Swim School",
-    slug: "british-swim-school-tampa-bay",
-    websiteUrl: "https://britishswimschool.com/tampa-bay/",
+    name: "Example Swim School",
+    slug: "example-swim-school",
+    websiteUrl: "https://example.invalid/swim-school/",
     pages: [page],
     location: "Tampa Bay",
   });
@@ -3646,7 +3643,7 @@ async function persistBusiness(business: Business, organizationIdOverride?: stri
   const client = await pool.connect();
   try {
     await client.query("begin");
-    const isInternalDemo = isInternalDemoSlug(business.slug);
+    const isInternalDemo = business.isInternalDemo === true;
     let organizationId = organizationIdOverride;
     if (organizationId) {
       const organization = await client.query<{ id: string }>("select id from organizations where id = $1", [organizationId]);
@@ -6356,8 +6353,8 @@ async function persistAction(business: Business, action: ActionFlow): Promise<Re
   if (!pool) return null;
   const result = await pool.query<Record<string, unknown>>(
     `insert into business_actions
-       (id, business_id, action_key, action_type, name, description, trigger_phrases, trigger_intents, capture_mode, fields, steps, completion, mode, execution_mode, attachment_policy, tracking_key, destination, provider, priority, required_fields, optional_fields, handoff_behavior, version, conditions, safety_policy, source_url, source_type, source_label, classification_reason, discovered_at, origin, lifecycle_status, review_reason, evidence, confidence, enabled, archived, created_at, updated_at)
-     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39)
+       (id, business_id, action_key, action_type, name, description, trigger_phrases, trigger_intents, capture_mode, fields, steps, completion, mode, execution_mode, attachment_policy, tracking_key, destination, provider, priority, required_fields, optional_fields, handoff_behavior, version, conditions, safety_policy, source_url, source_type, source_label, classification_reason, discovered_at, origin, lifecycle_status, review_reason, evidence, confidence, enabled, archived, created_at, updated_at, reviewed_at, reviewed_by_user_id)
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41)
      on conflict (business_id, action_key) do update set
        action_type = excluded.action_type,
        name = excluded.name,
@@ -6393,7 +6390,9 @@ async function persistAction(business: Business, action: ActionFlow): Promise<Re
        confidence = excluded.confidence,
        enabled = excluded.enabled,
        archived = excluded.archived,
-       updated_at = excluded.updated_at
+       updated_at = excluded.updated_at,
+       reviewed_at = coalesce(excluded.reviewed_at, business_actions.reviewed_at),
+       reviewed_by_user_id = coalesce(excluded.reviewed_by_user_id, business_actions.reviewed_by_user_id)
      returning id, business_id, steps, completion, version, updated_at`,
     [
       action.id,
@@ -6435,6 +6434,8 @@ async function persistAction(business: Business, action: ActionFlow): Promise<Re
       action.archived === true,
       action.createdAt,
       action.updatedAt,
+      action.reviewedAt ?? null,
+      action.reviewedBy ?? null,
     ],
   );
   return result.rows[0] ?? null;
@@ -7215,17 +7216,39 @@ async function getBusiness(slug: unknown): Promise<Business> {
   const value = requiredString(slug, "slug", 120);
   const loaded = await loadBusinessFromDatabase(value);
   if (loaded) {
+    scopeBusinessRuntime(loaded);
     businesses.set(value, loaded);
     await syncWebsitePricingFacts(loaded);
     return loaded;
   }
   const business = businesses.get(value);
   if (!business) throw httpError(404, "Demo workspace not found");
+  scopeBusinessRuntime(business);
   await syncWebsitePricingFacts(business);
   return business;
 }
 
+/**
+ * Runtime collections can outlive a crawl, publication, or legacy seed. Scope
+ * every tenant-bearing collection at the boundary so no owner, visitor, or
+ * recommendation path can accidentally consume a sibling business artifact.
+ */
+function scopeBusinessRuntime(business: Business): void {
+  const organizationId = business.organizationId ?? null;
+  business.actions = tenantScopedActions(business.actions, business.id, organizationId);
+  business.publishedActions = business.publishedActions
+    ? tenantScopedActions(business.publishedActions, business.id, organizationId)
+    : null;
+  business.facts = business.facts.filter((fact) => fact.businessId === business.id);
+  business.actionResources = business.actionResources.filter((resource) => resource.businessId === business.id);
+  business.actionSubmissions = business.actionSubmissions.filter((submission) => submission.businessId === business.id);
+  business.qnas = business.qnas.filter((qna) => qna.businessId === business.id);
+  if (business.primaryActionId && !business.actions.some((action) => action.id === business.primaryActionId)) business.primaryActionId = null;
+  if (business.publishedPrimaryActionId && !business.publishedActions?.some((action) => action.id === business.publishedPrimaryActionId)) business.publishedPrimaryActionId = null;
+}
+
 function publishedBusinessView(business: Business): Business {
+  scopeBusinessRuntime(business);
   if (!business.publishedAgentConfig) throw httpError(404, "AI front desk is not published");
   const publishedActions = business.publishedActions;
   return {
@@ -8200,6 +8223,7 @@ async function knowledgeReadinessForBusiness(business: Business): Promise<{
   failedSourceCount: number;
   semantic: Awaited<ReturnType<typeof embeddingReadinessForBusiness>>;
   readiness: ReturnType<typeof knowledgeReadinessSnapshot>;
+  criticalKnowledge: CriticalKnowledgeSummary;
 }> {
   const readySources = business.sources.filter((source) => source.crawlStatus === "ready");
   const readySourceIds = new Set(readySources.map((source) => source.id));
@@ -8210,6 +8234,13 @@ async function knowledgeReadinessForBusiness(business: Business): Promise<{
   const meaningfulChunkCount = business.chunks.filter((chunk) => readySourceIds.has(chunk.sourceId) && !isLowQualityWebChunk(business, chunk)).length;
   const contentQualityIssue = chunkCount > 0 && meaningfulChunkCount === 0;
   const semantic = await embeddingReadinessForBusiness(business);
+  const criticalKnowledge = criticalKnowledgeForBusiness({
+    businessName: business.name,
+    businessType: business.vertical,
+    content: business.chunks.map((chunk) => chunk.content).join(" "),
+    facts: business.facts,
+    actions: business.actions,
+  });
   const readiness = knowledgeReadinessSnapshot({
     sourceCount,
     chunkCount,
@@ -8220,9 +8251,10 @@ async function knowledgeReadinessForBusiness(business: Business): Promise<{
     failedSourceCount,
     contentQualityIssue,
     crawlCoverage: business.onboardingValidation.crawlCoverage,
+    criticalKnowledge,
     onboarding: business.onboardingValidation,
   });
-  return { readySources, sourceCount, chunkCount, meaningfulChunkCount, contentQualityIssue, pendingSourceCount, failedSourceCount, semantic, readiness };
+  return { readySources, sourceCount, chunkCount, meaningfulChunkCount, contentQualityIssue, pendingSourceCount, failedSourceCount, semantic, readiness, criticalKnowledge };
 }
 
 async function workspacePayload(business: Business) {
@@ -8232,7 +8264,7 @@ async function workspacePayload(business: Business) {
   const gapList = [...business.knowledgeGaps.values()];
   const gapCount = gapList.filter((gap) => gap.status === "open").length;
   const readinessData = await knowledgeReadinessForBusiness(business);
-  const { readySources, sourceCount, chunkCount, meaningfulChunkCount, contentQualityIssue, pendingSourceCount, failedSourceCount, semantic, readiness } = readinessData;
+  const { readySources, sourceCount, chunkCount, meaningfulChunkCount, contentQualityIssue, pendingSourceCount, failedSourceCount, semantic, readiness, criticalKnowledge } = readinessData;
   const factConflicts = resolveBusinessFacts(business.facts, {}).conflicts;
   const readinessScore = readiness.score;
   const readinessStatus = readiness.status;
@@ -8271,9 +8303,69 @@ async function workspacePayload(business: Business) {
     contextVersion: contextSnapshot.version,
     summaryVersion: contextSnapshot.version,
   };
+  const activeActions = business.actions.filter((action) => action.archived !== true);
+  const reviewedActions = actionsReviewComplete(activeActions);
+  const primaryActionApproved = Boolean(business.primaryActionId && activeActions.some((action) => action.id === business.primaryActionId && action.enabled && action.lifecycleStatus !== "disabled"));
+  const workflowGenerated = workflowRecordsForBusiness(activeActions).length > 0;
+  const actionReadinessResults = await Promise.all(activeActions.map((action) => actionReadinessForBusiness(business, action)));
+  const readyActionCount = actionReadinessResults.filter((result) => result.ready).length;
+  const providerActions = activeActions.filter((action) => action.executionMode === "PROVIDER_FLOW");
+  const readyProviderActionCount = providerActions.filter((action) => actionReadinessResults[activeActions.indexOf(action)]?.ready).length;
+  const highValuePageTypes = new Set(["pricing", "service", "policy", "hours", "location", "contact", "signup", "schedule"]);
+  const highValueSources = business.sources.filter((source) => highValuePageTypes.has(source.pageType));
+  const readyHighValueSources = readySources.filter((source) => highValuePageTypes.has(source.pageType));
+  const criticalFactChecks = criticalKnowledge.applicable ? criticalKnowledge.checks : [];
+  const verifiedCriticalFactCount = criticalFactChecks.filter((check) => check.status === "verified").length;
+  const crawlCoveragePercent = Math.max(0, Math.min(100, Number(business.onboardingValidation.crawlCoverage?.coveragePercent ?? (sourceCount ? 100 : 0))));
+  const criticalPageCoveragePercent = highValueSources.length
+    ? Math.round(readyHighValueSources.length / highValueSources.length * 100)
+    : 0;
+  const criticalFactCoveragePercent = criticalKnowledge.applicable
+    ? Math.round(verifiedCriticalFactCount / Math.max(1, criticalFactChecks.length) * 100)
+    : 100;
+  const readinessDimensions = {
+    crawlCoverage: {
+      status: sourceCount === 0 ? "missing" : crawlCoverageNeedsAttention(business.onboardingValidation.crawlCoverage) ? "review" : "ready",
+      score: crawlCoveragePercent,
+      threshold: 100,
+    },
+    criticalPageCoverage: {
+      status: highValueSources.length === 0 ? "missing" : readyHighValueSources.length === highValueSources.length ? "ready" : "review",
+      score: criticalPageCoveragePercent,
+      threshold: 100,
+    },
+    criticalFactCoverage: {
+      status: !criticalKnowledge.applicable || criticalKnowledge.needsAttention ? (criticalKnowledge.applicable ? "review" : "not_applicable") : "ready",
+      score: criticalFactCoveragePercent,
+      threshold: 100,
+    },
+    actionReadiness: {
+      status: !activeActions.length ? "missing" : reviewedActions && readyActionCount > 0 ? "ready" : "review",
+      score: activeActions.length ? Math.round(readyActionCount / activeActions.length * 100) : 0,
+      threshold: 100,
+      reviewed: reviewedActions,
+      readyActions: readyActionCount,
+      totalActions: activeActions.length,
+    },
+    workflowReadiness: {
+      status: workflowGenerated ? "ready" : "missing",
+      score: workflowGenerated ? 100 : 0,
+      threshold: 100,
+    },
+    integrationReadiness: {
+      status: providerActions.length === 0 ? "not_applicable" : readyProviderActionCount === providerActions.length ? "ready" : "review",
+      score: providerActions.length ? Math.round(readyProviderActionCount / providerActions.length * 100) : 100,
+      threshold: 100,
+      connectedProviderActions: readyProviderActionCount,
+      providerActions: providerActions.length,
+    },
+  };
   const setupSteps = [
     { id: "domain_verified", label: "Verify website", complete: business.ownershipStatus === "verified" },
     { id: "knowledge_ready", label: "Review knowledge", complete: sourceCount > 0 && meaningfulChunkCount > 0 && pendingSourceCount === 0 && failedSourceCount === 0 && !onboardingNeedsAttention },
+    { id: "actions_reviewed", label: "Review Actions", complete: reviewedActions },
+    { id: "primary_action_approved", label: "Approve primary Action", complete: primaryActionApproved },
+    { id: "workflow_generated", label: "Generate Workflow", complete: workflowGenerated },
     { id: "agent_tested", label: "Test assistant", complete: [...business.conversations.values()].some((conversation) => conversation.sessionId.startsWith("dashboard-") && conversation.messages.some((message) => message.role === "user" && message.content.trim())) },
     { id: "widget_installed", label: "Install widget", complete: business.widget.loadCount > 0 },
     { id: "agent_published", label: "Publish", complete: Boolean(business.agentPublishedAt || business.publishedAgentConfig) },
@@ -8409,8 +8501,12 @@ async function workspacePayload(business: Business) {
         openGaps: gapCount,
         pendingSources: pendingSourceCount,
         failedSources: failedSourceCount,
+        criticalKnowledge,
+        dimensions: readinessDimensions,
       },
+      criticalKnowledge,
     },
+    readiness: readinessDimensions,
     workflowContext,
     businessContext: {
       schemaVersion: businessModel.schemaVersion,
@@ -8729,6 +8825,12 @@ function isHighRiskPolicyQuestion(question: string): boolean {
   return /\b(make[\s-]?up|absence|absent|cancell?ation|cancel|refund|billing|bill|eligib(?:le|ility)|enrol(?:l|ment)?|restriction|notice\s+period|credit)\b/i.test(question);
 }
 
+function isCriticalFactQuestion(question: string, intent: RetrievalIntent): boolean {
+  return ["pricing", "hours", "location", "contact", "services", "policy"].includes(intent)
+    || isHighRiskPolicyQuestion(question)
+    || /\b(integrat\w*|availability|available|registration|register|sign\s*up|destination)\b/i.test(question);
+}
+
 function approvedProviderPolicyEvidence(workflow?: ActiveWorkflowAnswerContext): string | null {
   for (const value of Object.values(workflow?.state.lookupResults ?? {})) {
     if (!value || typeof value !== "object") continue;
@@ -8948,7 +9050,7 @@ function workflowPricingAnswer(
     }
   };
 
-  const plans = pricingFacts
+  const pricedFacts = pricingFacts
     .filter((fact) => !audience || !(audience.competing.test(`${fact.subject} ${fact.predicate} ${fact.valueText}`) && !audience.target.test(`${fact.subject} ${fact.predicate} ${fact.valueText}`)))
     .filter((fact) => /\$|€|£|\/month|per month|monthly|free/i.test(fact.valueText))
     .filter((fact, index, facts) => facts.findIndex((candidate) => `${candidate.subject}|${candidate.valueText}`.toLowerCase() === `${fact.subject}|${fact.valueText}`.toLowerCase()) === index)
@@ -8966,31 +9068,10 @@ function workflowPricingAnswer(
       return rightFree - leftFree;
     })
     .slice(0, 8);
-  if (!plans.length) return null;
+  const rendered = renderDeterministicPricingAnswer(customerBusinessName(business), pricedFacts, question);
+  if (!rendered) return null;
 
-  const amountFor = (fact: BusinessFact): number => {
-    const match = /(?:[$€£])\s*([\d,]+(?:\.\d{1,2})?)/.exec(fact.valueText);
-    return match ? Number(match[1].replace(/,/g, "")) : Number.POSITIVE_INFINITY;
-  };
-  const questionValue = question.toLowerCase();
-  const cheapest = /\b(?:cheapest|lowest(?:-priced)?|least expensive|most affordable)\b/.test(questionValue);
-  const namedPlan = plans.find((plan) => {
-    const subject = plan.subject.trim().toLowerCase();
-    return subject.length >= 2 && questionValue.includes(subject);
-  });
-
-  const audienceLabel = workflow && audience
-    ? /team|group|multiple/i.test(workflow.state.values.usage_type) ? "For team use" : "For individual use"
-    : null;
-  const selectedPlan = cheapest
-    ? [...plans].sort((left, right) => amountFor(left) - amountFor(right))[0]
-    : namedPlan;
-  const summary = selectedPlan
-    ? cheapest
-      ? `${canonicalizeCustomerCopy(business, selectedPlan.subject)} is the lowest-priced plan at ${selectedPlan.valueText}`
-      : `${canonicalizeCustomerCopy(business, selectedPlan.subject)} costs ${selectedPlan.valueText}`
-    : `${customerBusinessName(business)} starts at ${plans[0].valueText} for ${canonicalizeCustomerCopy(business, plans[0].subject)}${plans.length > 1 ? `. ${plans.slice(1).map((fact) => `${canonicalizeCustomerCopy(business, fact.subject)} is ${fact.valueText}`).join(". ")}` : ""}`;
-  const citations = plans
+  const citations = rendered.facts
     .map((fact) => {
       const source = fact.sourceId ? business.sources.find((item) => item.id === fact.sourceId) : null;
       return source ? { title: source.title, url: source.url, sourceId: source.id, pageType: source.pageType } : null;
@@ -8998,9 +9079,12 @@ function workflowPricingAnswer(
     .filter((citation): citation is NonNullable<typeof citation> => Boolean(citation))
     .filter((citation, index, list) => list.findIndex((item) => item.sourceId === citation.sourceId) === index)
     .slice(0, 2);
-  const fact = selectedPlan ?? plans[0];
+  const requestedPlan = rendered.plans.find((plan) => question.toLowerCase().includes(plan.name.toLowerCase()));
+  const fact = (requestedPlan?.fact
+    ?? rendered.plans[0]?.fact
+    ?? rendered.facts[0]) as BusinessFact;
   return {
-    answer: audienceLabel ? `${audienceLabel}, ${summary}.` : `${summary}.`,
+    answer: rendered.answer,
     fact,
     confidenceScore: Math.min(0.99, 0.72 + fact.confidence * 0.2 + (fact.authority === "owner_verified" || fact.authority === "system_of_record" ? 0.06 : 0)),
     citations,
@@ -9020,7 +9104,7 @@ async function verifiedRetrievedPricingAnswer(
   currentPage?: string | null,
   workflow?: ActiveWorkflowAnswerContext,
 ): Promise<StructuredFactAnswer | null> {
-  if (business.ownershipStatus !== "verified" && !business.isInternalDemo && !isInternalDemoSlug(business.slug)) return null;
+  if (business.ownershipStatus !== "verified" && !business.isInternalDemo) return null;
   const queryContext = retrievalContext(business, question, undefined, currentPage, workflow);
   const retrieval = await databaseRetrieval(business, queryContext.normalizedQuery, queryContext.expandedQuery, "pricing")
     ?? memoryRetrieval(business, queryContext.normalizedQuery, queryContext.expandedQuery, "pricing");
@@ -9146,7 +9230,7 @@ function contentEvidenceScore(
   vectorScore: number | null,
   metadata: Record<string, unknown> = {},
 ): number {
-  const terms = retrievalTokens(question, intent).filter((term) => term !== "plancraftai");
+  const terms = retrievalTokens(question, intent);
   const lower = content.toLowerCase();
   const coverage = terms.length ? terms.filter((term) => lower.includes(term)).length / terms.length : 0;
   const lexicalSignal = lexicalScore === null || !Number.isFinite(lexicalScore)
@@ -9458,6 +9542,11 @@ function structuredFactAnswer(
     kind,
     terms: [...tokenise(question), ...(queryAliases[intent] ?? [])],
   });
+  // Customer-facing structured answers must use the canonical safety rule:
+  // only a current, verified, non-conflicted fact may be presented as true.
+  // The resolver intentionally exposes a winner for owner tooling, but that
+  // winner is not authoritative when alternatives conflict.
+  if (resolution.status !== "matched") return null;
   const match = resolution.matches[0];
   if (!match || !match.matchedTerms.length || match.score <= 0) return null;
   const hasSpecificSubject = resolution.matches.some((candidate) => {
@@ -9466,6 +9555,11 @@ function structuredFactAnswer(
   });
   if (resolution.matches.length > 1 && !hasSpecificSubject) return null;
   const fact = match.fact;
+  if (fact.verificationStatus !== "VERIFIED" || factFreshnessScore(fact) < 0) return null;
+  const deterministicPricing = intent === "pricing"
+    ? renderDeterministicPricingAnswer(customerBusinessName(business), facts, question)
+    : null;
+  if (intent === "pricing" && !deterministicPricing) return null;
   if (intent === "policy" && /\b(cancel|cancellation|terminate|termination|end\s+(?:the\s+)?subscription)\b/i.test(question)
     && !hasCancellationEvidence(`${fact.subject} ${fact.predicate} ${fact.valueText}`)) {
     // A privacy/data-deletion policy is not a cancellation policy. Never let a
@@ -9477,7 +9571,7 @@ function structuredFactAnswer(
   const answer = fact.kind === "hours"
     ? `${customerBusinessName(business)}'s hours for ${subject} are ${value}.`
     : fact.kind === "pricing"
-      ? `${subject} costs ${value}.`
+      ? deterministicPricing!.answer
       : fact.kind === "contact"
         ? `${subject}: ${value}.`
         : fact.kind === "location"
@@ -9829,6 +9923,29 @@ async function answerQuestion(
       performance: { ...performanceTiming, backendTotalMs: performance.now() - answerStartedAt },
     };
   }
+  if (isCriticalFactQuestion(question, initialIntent)) {
+    const modelUsage: ModelUsage = {
+      route: "tier0",
+      model: null,
+      reason: "critical_fact_requires_verified_evidence",
+      inputTokens: 0,
+      outputTokens: 0,
+      estimatedCostUsd: 0,
+      latencyMs: 0,
+    };
+    return {
+      answer: "I don’t have verified information about that yet. I can help you contact the team.",
+      grounded: false,
+      citations: [],
+      knowledgeGap: existingGap ?? null,
+      fallbackEligible: true,
+      confidenceScore: 0,
+      confidenceBand: "low" as const,
+      retrieval: { mode: "critical_fact_requires_verified_evidence", intent: initialIntent, candidateCount: 0, topScore: 0, ...modelUsage },
+      modelUsage,
+      performance: { ...performanceTiming, backendTotalMs: performance.now() - answerStartedAt },
+    };
+  }
   const queryContext = retrievalContext(business, question, options.conversation, options.currentPage, options.workflow);
   const intent = queryContext.intent;
   const retrieval = await databaseRetrieval(business, queryContext.normalizedQuery, queryContext.expandedQuery, intent)
@@ -9928,7 +10045,7 @@ async function answerQuestion(
         }) && (await evaluateServerFeatureFlag(FEATURE_FLAG_RESPONSE_VALIDATION_SEMANTIC_VERIFIER, {
           organizationId: business.organizationId,
           businessId: business.id,
-          isInternal: business.isInternalDemo === true || isInternalDemoSlug(business.slug),
+          isInternal: business.isInternalDemo === true,
         })).enabled) {
           generated.answer = deterministicValidation.answer;
           const groundingCheck = await verifyGroundedAnswer({ question, answer: generated.answer, context });
@@ -10525,12 +10642,6 @@ function gentleNumericFieldPrompt(field: ActionField): string {
   return `Sure — ${prompt.charAt(0).toLowerCase()}${prompt.slice(1)}`;
 }
 
-function joinWorkflowContext(parts: string[]): string {
-  if (parts.length <= 1) return parts[0] ?? "";
-  if (parts.length === 2) return `${parts[0]} and ${parts[1]}`;
-  return `${parts.slice(0, -1).join(", ")}, and ${parts.at(-1)}`;
-}
-
 function workflowCapturedContext(action: ActionFlow, state: ConversationActionState): string {
   const valueFor = (keys: string[]): string => {
     const field = action.fields.find((candidate) => keys.includes(candidate.key));
@@ -10540,11 +10651,8 @@ function workflowCapturedContext(action: ActionFlow, state: ConversationActionSt
   const businessType = valueFor(["business_type", "business_type_or_size"]);
   const software = valueFor(["current_software", "software", "platform"]);
   const goal = valueFor(["main_goal", "goal", "primary_goal"]);
-  const parts: string[] = [];
-  if (businessType) parts.push(`a ${businessType.toLowerCase()}`);
-  if (software) parts.push(`using ${software}`);
-  if (goal) parts.push(`wanting ${/^better\b/i.test(goal) ? "" : "better "}${goal.toLowerCase()}`.replace(/\s+/g, " "));
-  if (parts.length) return joinWorkflowContext(parts);
+  const context = renderWorkflowCapturedContext({ businessType, software, goal });
+  if (context) return context;
 
   return action.fields
     .filter((field) => !/email|phone|name|address|token|secret/i.test(field.key))
@@ -10603,9 +10711,10 @@ function workflowResumePrompt(
   if (providerFallbackOfferPending(action, state, step)) return providerFallbackHelpPrompt(state);
   const context = workflowCapturedContext(action, state);
   if (step?.type === "redirect" && context) {
-    if (state.conversionAvailable === true && !asksHowToProceed(question)) return "";
+    const pricingInterruption = classifyQuestionIntent(question) === "pricing";
+    if (state.conversionAvailable === true && !asksHowToProceed(question) && !pricingInterruption) return "";
     const brand = assistantBrandName(business);
-    return `Based on what you’ve told me — ${context} — ${brand} may be a good fit. Ready to see how ${brand} works?`;
+    return `Based on what you’ve told me — ${context} — ${brand} may be a good fit. Would you like to see the demo?`;
   }
   return step ? workflowPrompt(action, state, step, business) : "The workflow is ready to continue.";
 }
@@ -11660,7 +11769,7 @@ async function continueWorkflowActionConversation(
     : providerQuestionContext
       ? { [providerQuestionContext.fieldKey]: candidateWorkflowValues[providerQuestionContext.fieldKey] }
       : (Object.keys(candidateWorkflowValues).length ? candidateWorkflowValues : extractWorkflowValues(action, question));
-  const extracted = applyWorkflowValues(action, state, extractedValues);
+  const extracted = applyWorkflowValues(action, state, extractedValues, question);
   invalidateWorkflowLookups(action, state, extracted.updated);
   for (const fieldKey of extracted.updated) {
     const field = workflowField(action, fieldKey);
@@ -14285,23 +14394,7 @@ async function recordActionFormSubmission(
   );
 }
 
-const seededBusinesses = [
-  seedDefaultBusiness(),
-  seedInternalBusiness({
-    name: "Munchkin Town",
-    slug: "munchkin-town",
-    websiteUrl: "https://munchkintown.com/",
-    location: "Tampa Bay",
-    content: "Munchkin Town offers indoor play, birthday parties, camps, and family activities for young children. Families can review play sessions, party packages, safety policies, and current availability on the website. Contact the team to reserve a visit or ask about private events.",
-  }),
-  seedInternalBusiness({
-    name: "Tampa Bay Family Dental",
-    slug: "tampa-bay-family-dental",
-    websiteUrl: "https://tampabayfamilydental.com/",
-    location: "Tampa Bay",
-    content: "Tampa Bay Family Dental provides preventive care, cleanings, exams, emergency visits, and cosmetic dental consultations for families. New patients can request an appointment, review accepted insurance information, and ask the office about current availability and payment options.",
-  }),
-];
+const seededBusinesses = [seedDefaultBusiness()];
 if (pool) {
   for (const seededBusiness of seededBusinesses) {
     const persistedSeed = await loadBusinessFromDatabase(seededBusiness.slug);
@@ -17209,6 +17302,8 @@ app.get("/api/v1/admin/action-registry", async (request) => {
       origin: row.origin === "discovered" ? "discovered" : "configured",
       lifecycleStatus: ["discovered", "needs_review", "approved", "active", "disabled"].includes(String(row.lifecycle_status)) ? String(row.lifecycle_status) : (row.enabled === true ? "active" : "disabled"),
       reviewReason: ["low_confidence", "unsafe_destination", "duplicate_action", "owner_override", "source_removed"].includes(String(row.review_reason)) ? String(row.review_reason) : null,
+      reviewedAt: row.reviewed_at ? toIso(row.reviewed_at) : null,
+      reviewedBy: typeof row.reviewed_by_user_id === "string" ? row.reviewed_by_user_id : null,
       evidence: Array.isArray(row.evidence) ? row.evidence : [],
       confidence: row.confidence === null || row.confidence === undefined ? null : Number(row.confidence),
       enabled: row.enabled === true,
@@ -17232,7 +17327,7 @@ app.patch("/api/v1/admin/action-registry/:actionId", async (request) => {
   if (typeof body.enabled !== "boolean" && !requestedStatus) throw httpError(400, "enabled or status is required");
   const actionResult = await pool.query<Record<string, unknown>>(
     `select a.id, a.business_id, a.action_type, a.destination, a.safety_policy, a.confidence,
-            a.origin, a.enabled, a.lifecycle_status, a.review_reason, a.source_type, a.source_url, a.evidence,
+            a.origin, a.enabled, a.lifecycle_status, a.review_reason, a.reviewed_at, a.reviewed_by_user_id, a.source_type, a.source_url, a.evidence,
             b.ownership_status, b.primary_action_id
      from business_actions a
      join businesses b on b.id = a.business_id
@@ -17274,15 +17369,18 @@ app.patch("/api/v1/admin/action-registry/:actionId", async (request) => {
     enabled: action.enabled === true,
     lifecycleStatus: action.lifecycle_status,
     reviewReason: action.review_reason ?? null,
+    reviewedAt: action.reviewed_at ? toIso(action.reviewed_at) : null,
+    reviewedBy: typeof action.reviewed_by_user_id === "string" ? action.reviewed_by_user_id : null,
     primaryActionId: action.primary_action_id ?? null,
   };
   await pool.query(
     `update business_actions
      set enabled = $2, lifecycle_status = $3, review_reason = $4,
+         reviewed_at = now(), reviewed_by_user_id = $5,
          archived = case when $2 then false else archived end,
          updated_at = now()
      where id = $1`,
-    [actionId, enabled, lifecycleStatus, reviewReason],
+    [actionId, enabled, lifecycleStatus, reviewReason, admin.id],
   );
   if (!enabled && String(action.primary_action_id ?? "") === actionId) {
     await pool.query("update businesses set primary_action_id = null, updated_at = now() where id = $1 and primary_action_id = $2", [action.business_id, actionId]);
@@ -17309,7 +17407,7 @@ app.patch("/api/v1/admin/action-registry/:actionId", async (request) => {
     reason: reviewReason,
   });
   invalidateBusinessRuntimeCache(String(action.business_id));
-  return { actionId, businessId: String(action.business_id), enabled, lifecycleStatus, reviewReason };
+  return { actionId, businessId: String(action.business_id), enabled, lifecycleStatus, reviewReason, reviewedAt: new Date().toISOString(), reviewedBy: admin.id };
 });
 
 app.patch("/api/v1/admin/businesses/:businessId/primary-action", async (request) => {
@@ -18268,7 +18366,7 @@ app.post("/api/v1/demo-access/exchange", async (request) => {
 
 app.get("/api/v1/demo-catalog", async () => ({
   demos: await Promise.all([...businesses.values()]
-    .filter((business) => isInternalDemoSlug(business.slug))
+    .filter((business) => business.isInternalDemo === true)
     .map((business) => publicWorkspacePayload(business))),
 }));
 
@@ -18279,15 +18377,15 @@ app.get("/api/v1/demo/:slug/public", async (request) => {
   // Landing-page demos are created on demand and are public only to the
   // visitor holding the short-lived demo access token. Seeded examples remain
   // open without a token.
-  if (!isInternalDemoSlug(slug)) await requireDemoOwner(business, request);
+  if (!business.isInternalDemo) await requireDemoOwner(business, request);
   return publicWorkspacePayload(business);
 });
 
 app.post("/api/v1/demo/:slug/public/test", async (request) => {
   const params = request.params as { slug?: string };
   const slug = requiredString(params.slug, "slug", 120);
-  if (!isInternalDemoSlug(slug)) throw httpError(404, "Public demo assistant not found");
   const business = await getBusiness(slug);
+  if (!business.isInternalDemo) throw httpError(404, "Public demo assistant not found");
   const question = requiredString(asRecord(request.body).question, "question", 1_000);
   // Public samples are intentionally read-only: prospects can test the agent,
   // but their questions do not mutate the seeded demo's conversations or gaps.
@@ -18335,7 +18433,7 @@ app.get("/api/v1/demo/:slug/website-preview", async (request) => {
 app.post("/api/v1/demo/:slug/evaluation", async (request) => {
   const params = request.params as { slug?: string };
   const business = await getBusiness(params.slug);
-  if (!isInternalDemoSlug(business.slug)) await requireDemoOwner(business, request);
+  if (!business.isInternalDemo) await requireDemoOwner(business, request);
   const requestedLimit = Number(asRecord(request.body).limit ?? 10);
   return evaluateBusiness(business, Number.isFinite(requestedLimit) ? requestedLimit : 10);
 });

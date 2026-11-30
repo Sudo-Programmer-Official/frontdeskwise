@@ -264,8 +264,38 @@ function swimFlow(): ReferenceBusiness {
   };
 }
 
+function durableReferenceBusiness(
+  key: string,
+  name: string,
+  businessType: string,
+  content: string,
+  actionKey: string,
+  contextVersion: number,
+): ReferenceBusiness {
+  const actions = defaultActionFlows(name, `${businessType} ${content}`, (candidate) => `${key}-${candidate}`);
+  const workflow = actions.find((candidate) => candidate.key === actionKey);
+  if (!workflow) throw new Error(`reference_${key}_workflow_missing`);
+  return {
+    key,
+    name,
+    businessId: `reference-${key}`,
+    contextVersion,
+    actions,
+    workflow,
+    primaryAction: workflow,
+  };
+}
+
 export function referenceBusinesses(): ReferenceBusiness[] {
-  return [salonFlow(), planFlow(), swimFlow()];
+  return [
+    swimFlow(),
+    salonFlow(),
+    durableReferenceBusiness("daycarespots", "DaycareSpots", "marketplace", "daycare tours, waitlists, and provider search", "book_tour", 14),
+    durableReferenceBusiness("huddlemate", "HuddleMate", "software", "team workspace and guided demo", "request_demo", 15),
+    durableReferenceBusiness("munchkin-town", "Munchkin Town", "family activity center", "open play and birthday appointments", "book_appointment", 16),
+    durableReferenceBusiness("bay-breeze-air", "Bay Breeze Air", "HVAC service", "repair estimates and emergency service", "request_quote", 17),
+    planFlow(),
+  ];
 }
 
 function cloneState(state: ConversationActionState | null): ConversationActionState | null {
@@ -535,6 +565,7 @@ export async function runReferenceCertification(fixture?: ReferenceFixture) {
   for (const entry of loaded.businesses) {
     const business = businesses.get(entry.key);
     if (!business) throw new Error(`reference_business_missing:${entry.key}`);
+    if (entry.turns.length === 0) throw new Error(`reference_fixture_empty:${entry.key}`);
     let state: ReferenceState = { action: null, state: null, handoffState: "AI_ACTIVE", providerCall: null, cta: null };
     const workflowVerification = verifyWorkflowDefinition(business.workflow);
     const turns: ReferenceTurnResult[] = [];

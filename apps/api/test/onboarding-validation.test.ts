@@ -66,7 +66,7 @@ test("multi-page coverage prevents a seed-only crawl from becoming knowledge rea
   assert.equal(validation.status, "needs_attention");
   assert.equal(validation.code, "CRAWL_PARTIAL");
   assert.equal(validation.knowledgeReady, false);
-  assert.match(validation.message, /some website pages could not be read/i);
+  assert.match(validation.message, /partially indexed.*captured 1 of 17/i);
   assert.equal(validation.crawlCoverage?.discoveredUrls, 38);
 });
 

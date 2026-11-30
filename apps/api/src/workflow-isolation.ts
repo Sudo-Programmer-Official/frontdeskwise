@@ -1,5 +1,26 @@
 import type { ActionFlow } from "./action-flows.js";
 
+/**
+ * Scope runtime action definitions before they are used by owner, visitor, or
+ * workflow code. Legacy in-memory actions may not have tenant metadata yet;
+ * those are safe to adopt into the active business, while an explicit foreign
+ * business or organization is never safe to render.
+ */
+export function tenantScopedActions(
+  actions: ActionFlow[],
+  businessId: string,
+  organizationId?: string | null,
+): ActionFlow[] {
+  return actions
+    .filter((action) => action.businessId === undefined || action.businessId === businessId)
+    .filter((action) => !organizationId || action.organizationId === undefined || action.organizationId === organizationId)
+    .map((action) => ({
+      ...action,
+      businessId: action.businessId ?? businessId,
+      ...(organizationId ? { organizationId: action.organizationId ?? organizationId } : {}),
+    }));
+}
+
 export type WorkflowIsolationInput = {
   businessId: string;
   businessName: string;

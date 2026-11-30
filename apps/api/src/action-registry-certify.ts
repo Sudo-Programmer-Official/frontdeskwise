@@ -10,8 +10,12 @@ const adminToken = process.env.FDW_CERTIFY_ADMIN_TOKEN;
 const question = process.env.FDW_CERTIFY_QUESTION;
 
 if (!baseUrl || !slug || !ownerToken || !adminToken) {
-  throw new Error("Set FDW_CERTIFY_BASE_URL, FDW_CERTIFY_SLUG, FDW_CERTIFY_OWNER_TOKEN, and FDW_CERTIFY_ADMIN_TOKEN");
-}
+  console.error(JSON.stringify({
+    status: "SKIPPED_REQUIRED",
+    required: ["FDW_CERTIFY_BASE_URL", "FDW_CERTIFY_SLUG", "FDW_CERTIFY_OWNER_TOKEN", "FDW_CERTIFY_ADMIN_TOKEN"],
+  }));
+  process.exitCode = 1;
+} else {
 
 async function request<T extends Json>(path: string, token: string, init: RequestInit = {}): Promise<T> {
   const response = await fetch(`${baseUrl}${path}`, {
@@ -93,3 +97,4 @@ console.log(JSON.stringify({
   lifecycle: ["discovered", "approved", "primary_set", "disabled", "primary_cleared"],
   auditEvents: [...events],
 }, null, 2));
+}

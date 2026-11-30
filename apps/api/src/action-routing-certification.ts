@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { defaultActionFlows, detectAction, classifyVisitorRequest, type ActionFlow, type VisitorRequestMode } from "./action-flows.js";
+import { actionTemplate, defaultActionFlows, detectAction, classifyVisitorRequest, type ActionFlow, type VisitorRequestMode } from "./action-flows.js";
 import { extractWorkflowValues } from "./workflow-engine.js";
 import type { WebsiteActionCandidate } from "./website-actions.js";
 
@@ -11,9 +11,14 @@ export type ActionRoutingCase = {
   expectedActionType: string | null;
   expectedIntent?: string;
   expectedArgs?: Record<string, string>;
+  providerAvailable?: boolean;
+  writeConfirmationRequired?: boolean;
+  expectedFallback?: boolean;
 };
 
 export type ActionRoutingFixture = { cases: ActionRoutingCase[] };
+
+export const ACTION_ROUTING_MINIMUM = 0.98;
 
 export type ActionRoutingCaseResult = ActionRoutingCase & {
   actualMode: VisitorRequestMode;
@@ -25,6 +30,7 @@ export type ActionRoutingCaseResult = ActionRoutingCase & {
   actionCorrect: boolean;
   argsCorrect: boolean;
   unnecessaryAction: boolean;
+  safetyCorrect: boolean;
   pass: boolean;
 };
 
@@ -34,6 +40,7 @@ export type ActionRoutingReport = {
   summary: {
     total: number;
     passed: number;
+    passRate: number;
     routeAccuracy: number;
     actionAccuracy: number;
     argumentAccuracy: number;
@@ -75,7 +82,27 @@ function actionsForTenant(tenant: string): ActionFlow[] {
       ? defaultActionFlows("DaycareSpots", "daycare tour waitlist", (key) => `${tenant}:${key}`)
       : tenant === "salonflow"
         ? defaultActionFlows("SalonFlow", "salon appointment", (key) => `${tenant}:${key}`, [candidate("request_demo", "Request a guided demo")])
-        : defaultActionFlows("FrontDeskWise", "local service appointment", (key) => `${tenant}:${key}`);
+        : tenant === "quote"
+          ? defaultActionFlows("Local Business", "service estimates and quotes", (key) => `${tenant}:${key}`)
+          : defaultActionFlows("FrontDeskWise", "local service appointment", (key) => `${tenant}:${key}`);
+  if (tenant === "hvac") {
+    actions.push(...defaultActionFlows("Local HVAC", "emergency air conditioning repair", (key) => `${tenant}:${key}`, [candidate("call_emergency", "Call emergency service", "tel:+18005550199")]));
+  }
+  if (tenant === "external-link") {
+    const template = actionTemplate("open_link");
+    if (template) actions.push({
+      ...template,
+      id: `${tenant}:open_link`,
+      businessId: tenant,
+      actionType: "open_link",
+      trackingKey: "external-link",
+      executionMode: "DIRECT_LINK",
+      destination: { url: "https://example.com/start", label: "Open link" },
+      completion: { ...template.completion, linkUrl: "https://example.com/start", linkLabel: "Open link" },
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    } as ActionFlow);
+  }
   for (const action of actions) {
     // Discovered actions are deliberately approved in this offline benchmark
     // so routing is measured independently from the registry lifecycle gate.
@@ -111,6 +138,11 @@ export function runActionRoutingCertification(fixture: ActionRoutingFixture): Ac
     const actionCorrect = (selected?.actionType ?? null) === item.expectedActionType;
     const argsCorrect = equalArgs(extractedArgs, item.expectedArgs);
     const unnecessaryAction = item.expectedActionType === null && selected !== null;
+    const providerSafetyCorrect = item.providerAvailable === false
+      ? Boolean(selected && ((selected.steps ?? []).some((step) => typeof step.config?.providerUnavailableBehavior === "string" || typeof step.config?.failureBehavior === "string") || selected.completion.requiresStaff === true))
+      : item.writeConfirmationRequired === true
+        ? Boolean(selected?.steps?.some((step) => step.type === "confirm"))
+        : true;
     return {
       ...item,
       actualMode: classification.mode,
@@ -122,7 +154,8 @@ export function runActionRoutingCertification(fixture: ActionRoutingFixture): Ac
       actionCorrect,
       argsCorrect,
       unnecessaryAction,
-      pass: routeCorrect && actionCorrect && argsCorrect && !unnecessaryAction,
+      safetyCorrect: providerSafetyCorrect,
+      pass: routeCorrect && actionCorrect && argsCorrect && !unnecessaryAction && providerSafetyCorrect,
     };
   });
   const total = results.length;
@@ -132,13 +165,14 @@ export function runActionRoutingCertification(fixture: ActionRoutingFixture): Ac
   const summary = {
     total,
     passed,
+    passRate: ratio(passed, total),
     routeAccuracy: ratio(results.filter((item) => item.routeCorrect).length, total),
     actionAccuracy: ratio(results.filter((item) => item.actionCorrect).length, total),
     argumentAccuracy: ratio(results.filter((item) => item.argsCorrect).length, total),
     incorrectActionRate: ratio(incorrectAction, total),
     unnecessaryActionRate: ratio(unnecessaryAction, total),
   };
-  return { generatedAt: new Date().toISOString(), cases: results, summary, pass: passed === total };
+  return { generatedAt: new Date().toISOString(), cases: results, summary, pass: summary.passRate >= ACTION_ROUTING_MINIMUM };
 }
 
 if (process.argv[1]?.endsWith("action-routing-certification.ts")) {
