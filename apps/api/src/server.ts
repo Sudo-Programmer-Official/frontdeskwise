@@ -6643,7 +6643,12 @@ async function persistBusinessFact(business: Business, fact: BusinessFact): Prom
            (id, business_id, kind, subject, predicate, value, value_text, source_type, authority, source_id, source_url, source_label,
             source_hash, extracted_at, last_seen_at, verification_status, confidence, freshness_policy, observed_at, expires_at, active, version, created_at, updated_at)
          values ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
-         on conflict (business_id, kind, subject, predicate, source_type, (coalesce(source_id, ''))) where active
+         -- Website pricing IDs can collide with a stale historical row while
+         -- the active source-key index is being rebuilt. An inference-free
+         -- conflict clause handles either unique constraint idempotently.
+         on conflict${fact.sourceType === "website" && fact.kind === "pricing"
+           ? ""
+           : " (business_id, kind, subject, predicate, source_type, (coalesce(source_id, ''))) where active"}
          do update set${updateColumns}
          returning id`
       : `insert into business_facts
