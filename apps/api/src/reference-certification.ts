@@ -36,6 +36,7 @@ export type ReferenceResponseClass =
   | "knowledge_answer"
   | "recommendation"
   | "provider_result"
+  | "conversational"
   | "cta"
   | "handoff_requested"
   | "handoff_waiting";
@@ -441,6 +442,8 @@ export function runReferenceTurn(business: ReferenceBusiness, prior: ReferenceSt
   route = orchestration.route;
   if (handoffState === "HUMAN_ACTIVE" || handoffState === "AI_ASSISTED") {
     responseClass = "handoff_waiting";
+  } else if (route === "CONVERSATIONAL") {
+    responseClass = "conversational";
   } else if (route === "HUMAN_HANDOFF") {
     handoffState = "WAITING_FOR_STAFF";
     responseClass = "handoff_requested";

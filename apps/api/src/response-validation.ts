@@ -32,11 +32,12 @@ export type ResponseValidationInput = {
   question?: string;
   answer: unknown;
   publicTerms?: readonly string[];
-  route?: "state" | "workflow" | "provider" | "knowledge" | "generative" | "handoff" | "system";
+  route?: "conversation" | "state" | "workflow" | "provider" | "knowledge" | "generative" | "handoff" | "system";
   grounded?: boolean;
   confidenceScore?: number;
   citations?: readonly unknown[];
   hasReliableEvidence?: boolean;
+  fallbackEligible?: boolean;
   evidence?: string;
   conflictCount?: number;
   structuralFailure?: boolean;
@@ -141,7 +142,7 @@ function reasonForInput(input: ResponseValidationInput, answer: string): Respons
   if (internalFailureCopy.test(answer) || implementationPayload.test(answer)) {
     return /format|render/i.test(answer) ? "ANSWER_RENDER_FAILURE" : "UNSUPPORTED_CUSTOMER_COPY";
   }
-  if (input.route === "knowledge" || input.route === "generative") {
+  if ((input.route === "knowledge" || input.route === "generative") && input.fallbackEligible !== false) {
     if (input.conflictCount && input.conflictCount > 0) return "CONFLICTED_EVIDENCE";
     if (input.grounded === true && input.hasReliableEvidence === false) return "ANSWER_NOT_GROUNDED";
     if (input.hasReliableEvidence === false) return "RETRIEVAL_LOW_CONFIDENCE";

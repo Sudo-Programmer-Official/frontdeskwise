@@ -36,6 +36,29 @@ test("deterministic state answers do not require evidence or a semantic verifier
   }), false);
 });
 
+test("deterministic conversational answers bypass knowledge fallback eligibility", () => {
+  const result = validateCustomerResponse({
+    question: "hi",
+    answer: "Hi! How can I help?",
+    route: "conversation",
+    grounded: false,
+    fallbackEligible: false,
+  });
+  assert.equal(result.accepted, true);
+  assert.equal(result.answer, "Hi! How can I help?");
+});
+
+test("verified-information fallback is only eligible for knowledge routes", () => {
+  const result = validateCustomerResponse({
+    question: "hi",
+    answer: "Hi! How can I help?",
+    route: "knowledge",
+    grounded: false,
+    fallbackEligible: false,
+  });
+  assert.equal(result.accepted, true);
+});
+
 test("complex or low-confidence knowledge answers escalate to semantic verification", () => {
   assert.equal(shouldRunSemanticVerifier({
     question: "Given what I told you, which plan is best and why?",

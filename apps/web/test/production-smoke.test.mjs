@@ -370,6 +370,13 @@ test("widget preserves visitor messages through send and history reconciliation"
   assert.match(widgetRenderer, /precedingMessage = state\.messages\.at\(-2\)/);
 });
 
+test("widget blocks duplicate in-flight turns while retaining retry idempotency", () => {
+  assert.match(widgetEmbed, /if \(!question \|\| state\.typing\) return;/);
+  assert.match(widgetEmbed, /retry\.clientMessageId/);
+  assert.match(widgetEmbed, /clientMessageId/);
+  assert.match(widgetEmbed, /One in-flight turn owns the composer/);
+});
+
 test("widget reconciles stale action state and never shows a global CTA over an active workflow", () => {
   assert.match(widgetEmbed, /function reconcileRemoteConversation/);
   assert.match(widgetEmbed, /remoteAction\.status === "completed"/);

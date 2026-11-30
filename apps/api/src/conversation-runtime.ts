@@ -10,6 +10,7 @@ import { currentWorkflowStep, workflowField, workflowNextBestAction, workflowSum
 export type RuntimeHandoffState = "AI_ACTIVE" | "CONTACT_REQUIRED" | "WAITING_FOR_STAFF" | "FOLLOW_UP_PENDING" | "HUMAN_ACTIVE" | "AI_ASSISTED" | null;
 
 export type RuntimeRoute =
+  | "CONVERSATIONAL"
   | "GENERAL_QUESTION"
   | "WORKFLOW_CONTINUATION"
   | "INTERRUPTION"

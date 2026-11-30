@@ -3,11 +3,11 @@ import { isExplicitHumanRequest } from "./handoff-policy.js";
 import { classifyQuestionIntent, type RetrievalIntent } from "./retrieval.js";
 import { currentWorkflowStep, resolveWorkflowValue, workflowNextBestAction, type WorkflowNextBestAction, type WorkflowValueResolution } from "./workflow-engine.js";
 import { handoffSuppressesAi, type RuntimeHandoffState } from "./conversation-runtime.js";
-import { isAcknowledgement } from "./conversation-state.js";
+import { classifyConversationalIntent, isAcknowledgement, type ConversationalIntent } from "./conversation-state.js";
 
 export { isAcknowledgement } from "./conversation-state.js";
 
-export type ConversationRoute = "GENERAL_QUESTION" | "WORKFLOW_CONTINUATION" | "INTERRUPTION" | "EXPLICIT_ACTION" | "HUMAN_HANDOFF" | "PROVIDER_RESULT";
+export type ConversationRoute = "CONVERSATIONAL" | "GENERAL_QUESTION" | "WORKFLOW_CONTINUATION" | "INTERRUPTION" | "EXPLICIT_ACTION" | "HUMAN_HANDOFF" | "PROVIDER_RESULT";
 
 export type ConversationOrchestrationInput = {
   message: string;
@@ -20,6 +20,7 @@ export type ConversationOrchestrationInput = {
 export type ConversationOrchestrationDecision = {
   route: ConversationRoute;
   conversationalIntent: RetrievalIntent | "general";
+  detectedConversationalIntent: ConversationalIntent | null;
   actionIntent: string;
   requestMode: "informational" | "transactional";
   confidence: number;
@@ -33,6 +34,7 @@ export type ConversationOrchestrationDecision = {
   pendingStepId: string | null;
   resolver: WorkflowValueResolution | null;
   generalRouterBypassed: boolean;
+  fallbackEligible: boolean;
 };
 
 const interruptionIntents = new Set<RetrievalIntent>([
@@ -146,6 +148,7 @@ export function decideConversationRoute(input: ConversationOrchestrationInput): 
   const explicitHumanRequest = isExplicitHumanRequest(message);
   const request = classifyVisitorRequest(message);
   const conversationalIntent = classifyQuestionIntent(message);
+  const detectedConversationalIntent = classifyConversationalIntent(message);
   const active = hasActiveWorkflow(input.activeAction, input.actionState);
   const currentStep = active && input.activeAction && input.actionState ? currentWorkflowStep(input.activeAction, input.actionState) : null;
   const activeWorkflowId = input.actionState?.actionId ?? input.activeAction?.id ?? null;
@@ -182,6 +185,8 @@ export function decideConversationRoute(input: ConversationOrchestrationInput): 
       handoffState,
       ...workflowMeta,
       generalRouterBypassed: false,
+      detectedConversationalIntent,
+      fallbackEligible: false,
     };
   }
 
@@ -201,6 +206,8 @@ export function decideConversationRoute(input: ConversationOrchestrationInput): 
       handoffState,
       ...workflowMeta,
       generalRouterBypassed: false,
+      detectedConversationalIntent,
+      fallbackEligible: false,
     };
   }
 
@@ -220,6 +227,8 @@ export function decideConversationRoute(input: ConversationOrchestrationInput): 
       handoffState,
       ...workflowMeta,
       generalRouterBypassed: false,
+      detectedConversationalIntent,
+      fallbackEligible: false,
     };
   }
 
@@ -239,6 +248,32 @@ export function decideConversationRoute(input: ConversationOrchestrationInput): 
       handoffState,
       ...workflowMeta,
       generalRouterBypassed: false,
+      detectedConversationalIntent,
+      fallbackEligible: false,
+    };
+  }
+
+  // Social turns are complete customer interactions. They preserve an active
+  // workflow cursor, but never enter retrieval, provider execution, or the
+  // safe knowledge fallback path.
+  if (detectedConversationalIntent === "GREETING" || detectedConversationalIntent === "CLOSE") {
+    return {
+      route: "CONVERSATIONAL",
+      conversationalIntent,
+      detectedConversationalIntent,
+      actionIntent: request.actionIntent,
+      requestMode: request.mode,
+      confidence: 1,
+      reason: detectedConversationalIntent === "GREETING" ? "greeting" : "conversational_close",
+      preserveWorkflowState: active,
+      activeWorkflowId,
+      currentStepId,
+      nextBestAction,
+      interruptionIntent: null,
+      handoffState,
+      ...workflowMeta,
+      generalRouterBypassed: true,
+      fallbackEligible: false,
     };
   }
 
@@ -261,6 +296,8 @@ export function decideConversationRoute(input: ConversationOrchestrationInput): 
       handoffState,
       ...workflowMeta,
       generalRouterBypassed: true,
+      detectedConversationalIntent,
+      fallbackEligible: false,
     };
   }
   if (active && pending.resolution?.status === "AMBIGUOUS") {
@@ -279,6 +316,8 @@ export function decideConversationRoute(input: ConversationOrchestrationInput): 
       handoffState,
       ...workflowMeta,
       generalRouterBypassed: true,
+      detectedConversationalIntent,
+      fallbackEligible: false,
     };
   }
 
@@ -300,6 +339,8 @@ export function decideConversationRoute(input: ConversationOrchestrationInput): 
       handoffState,
       ...workflowMeta,
       generalRouterBypassed: true,
+      detectedConversationalIntent,
+      fallbackEligible: false,
     };
   }
 
@@ -325,6 +366,8 @@ export function decideConversationRoute(input: ConversationOrchestrationInput): 
       handoffState,
       ...workflowMeta,
       generalRouterBypassed: false,
+      detectedConversationalIntent,
+      fallbackEligible: true,
     };
   }
 
@@ -350,6 +393,8 @@ export function decideConversationRoute(input: ConversationOrchestrationInput): 
       handoffState,
       ...workflowMeta,
       generalRouterBypassed: false,
+      detectedConversationalIntent,
+      fallbackEligible: false,
     };
   }
 
@@ -369,6 +414,8 @@ export function decideConversationRoute(input: ConversationOrchestrationInput): 
       handoffState,
       ...workflowMeta,
       generalRouterBypassed: false,
+      detectedConversationalIntent,
+      fallbackEligible: false,
     };
   }
 
@@ -387,5 +434,7 @@ export function decideConversationRoute(input: ConversationOrchestrationInput): 
     handoffState,
     ...workflowMeta,
     generalRouterBypassed: false,
+    detectedConversationalIntent,
+    fallbackEligible: true,
   };
 }

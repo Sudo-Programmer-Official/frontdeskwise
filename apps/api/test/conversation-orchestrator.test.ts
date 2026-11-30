@@ -64,6 +64,22 @@ test("acknowledgements stay out of knowledge-question routing", () => {
   const decision = decideConversationRoute({ message: "sounds good" });
   assert.equal(decision.route, "GENERAL_QUESTION");
   assert.equal(decision.reason, "acknowledgement");
+  assert.equal(decision.detectedConversationalIntent, "ACKNOWLEDGEMENT");
+  assert.equal(decision.fallbackEligible, false);
+});
+
+test("greetings and conversational closes are deterministic routes", () => {
+  for (const [message, reason] of [["hi", "greeting"], ["hello", "greeting"], ["how are you?", "greeting"], ["bye", "conversational_close"], ["thanks, bye", "conversational_close"]] as const) {
+    const decision = decideConversationRoute({ message });
+    assert.equal(decision.route, "CONVERSATIONAL", message);
+    assert.equal(decision.reason, reason, message);
+    assert.equal(decision.fallbackEligible, false, message);
+    assert.equal(decision.generalRouterBypassed, true, message);
+  }
+  const active = decideConversationRoute({ message: "hi", activeAction: action, actionState: createActionState(action) });
+  assert.equal(active.route, "CONVERSATIONAL");
+  assert.equal(active.preserveWorkflowState, true);
+  assert.equal(active.currentStepId, "preferred-days");
 });
 
 test("side questions interrupt without losing the active workflow cursor", () => {

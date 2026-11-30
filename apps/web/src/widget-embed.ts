@@ -924,7 +924,10 @@ type FrontDeskWiseWindow = Window & {
   }
 
   async function ask(question: string, retry: { messageId?: string; clientMessageId?: string } = {}): Promise<void> {
-    if (!question) return;
+    // One in-flight turn owns the composer. The API already deduplicates a
+    // retry with the same clientMessageId; this guard also prevents rapid
+    // double-submit events from creating separate behavioral turns.
+    if (!question || state.typing) return;
     if (statusNoticeTimer !== null) {
       window.clearTimeout(statusNoticeTimer);
       statusNoticeTimer = null;

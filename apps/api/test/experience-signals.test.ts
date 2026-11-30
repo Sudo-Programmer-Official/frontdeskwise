@@ -37,6 +37,29 @@ test("normal grounded turns do not create experience signals", () => {
   assert.equal(assessment.runtimeAdaptation.acknowledge, false);
 });
 
+test("repeated greetings and acknowledgements never become frustration evidence", () => {
+  for (const message of ["hi", "hello", "okay", "thanks", "bye"]) {
+    const assessment = assessExperienceSignals({
+      message,
+      previousUserMessages: [message, message],
+      workflow: { sameStepAttempts: 8, unchangedTurns: 8, loopGuardTriggered: true },
+    });
+    assert.equal(assessment.frustrationScore, 0, message);
+    assert.equal(assessment.signals.length, 0, message);
+    assert.equal(assessment.runtimeAdaptation.strategy, "none", message);
+  }
+});
+
+test("rapid duplicate submissions do not count as repeated-question frustration", () => {
+  const assessment = assessExperienceSignals({
+    message: "What are your hours?",
+    previousUserMessages: ["What are your hours?"],
+    duplicateSubmission: true,
+  });
+  assert.equal(assessment.frustrationScore, 0);
+  assert.deepEqual(assessment.signals, []);
+});
+
 test("a single non-threatening abusive turn uses a calm recovery boundary", () => {
   const assessment = assessExperienceSignals({
     message: "Fuck off, this is useless.",

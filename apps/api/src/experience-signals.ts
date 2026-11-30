@@ -1,5 +1,6 @@
 import { normalizeImprovementQuestion } from "./improvement-signals.js";
 import { isExplicitHumanRequest } from "./handoff-policy.js";
+import { classifyConversationalIntent } from "./conversation-state.js";
 
 export type ExperienceSignalType =
   | "frustration"
@@ -45,6 +46,8 @@ export type ExperienceRecoveryStrategy =
 export type ExperienceSignalInput = {
   message: string;
   previousUserMessages?: string[];
+  /** A transport retry is not independent behavioral evidence. */
+  duplicateSubmission?: boolean;
   workflow?: {
     stepId?: string | null;
     sameStepAttempts?: number;
@@ -169,14 +172,18 @@ function addSignal(
 }
 
 function severityFor(score: number, input: ExperienceSignalInput): ExperienceSignalSeverity {
+  const isConversationalTurn = classifyConversationalIntent(input.message) !== null;
   const workflowFailure = Boolean(
-    input.workflow?.loopGuardTriggered
-      || (input.workflow?.sameStepAttempts ?? 0) >= 2
-      || (input.behavior?.failedActions ?? 0) > 0
-      || input.result?.actionDeliveryStatus === "failed"
-      || input.behavior?.abandonedAfterError,
+    !isConversationalTurn
+      && (input.workflow?.loopGuardTriggered
+        || (input.workflow?.sameStepAttempts ?? 0) >= 2
+        || (input.behavior?.failedActions ?? 0) > 0
+        || input.result?.actionDeliveryStatus === "failed"
+        || input.behavior?.abandonedAfterError),
   );
-  if ((score >= 5 && workflowFailure) || input.workflow?.loopGuardTriggered || input.behavior?.abandonedAfterError && (input.behavior.failedActions ?? 0) > 0) return "critical";
+  if ((score >= 5 && workflowFailure)
+    || !isConversationalTurn && input.workflow?.loopGuardTriggered
+    || !isConversationalTurn && input.behavior?.abandonedAfterError && (input.behavior.failedActions ?? 0) > 0) return "critical";
   if (score >= 3 || workflowFailure) return "high";
   if (score >= 2) return "medium";
   return "low";
@@ -186,18 +193,20 @@ export function assessExperienceSignals(input: ExperienceSignalInput): Experienc
   const message = input.message.trim();
   const previous = input.previousUserMessages ?? [];
   const signals: ExperienceSignal[] = [];
+  const isConversationalTurn = classifyConversationalIntent(message) !== null;
   const frustrationMatches = explicitFrustrationPatterns.filter(({ pattern }) => pattern.test(message));
   const explicitFrustrationScore = frustrationMatches.reduce((total, match) => total + match.weight, 0);
   const abusive = isNonThreateningAbuse(message);
   const hasServiceIntent = serviceIntentPattern.test(message);
   const repeatedAbuse = abusive && abusiveMessageCount(previous) > 0 && !hasServiceIntent;
-  const isRepeated = repeatedQuestion(message, previous);
-  const isCorrection = correctionPattern.test(message);
+  const isRepeated = !isConversationalTurn && input.duplicateSubmission !== true && repeatedQuestion(message, previous);
+  const isCorrection = !isConversationalTurn && correctionPattern.test(message);
   const requestedHandoff = Boolean(input.result?.handoff) || isExplicitHumanRequest(message);
   const hasWorkflowFailure = Boolean(
-    input.workflow?.loopGuardTriggered
-      || (input.workflow?.sameStepAttempts ?? 0) >= 2
-      || (input.workflow?.unchangedTurns ?? 0) >= 2,
+    !isConversationalTurn
+      && (input.workflow?.loopGuardTriggered
+        || (input.workflow?.sameStepAttempts ?? 0) >= 2
+        || (input.workflow?.unchangedTurns ?? 0) >= 2),
   );
   const failedAction = input.result?.actionDeliveryStatus === "failed"
     || (input.behavior?.failedActions ?? 0) > 0

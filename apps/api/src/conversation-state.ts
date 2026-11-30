@@ -25,6 +25,8 @@ export type ConversationAcknowledgementContext = {
   workflowPrompt?: string | null;
 };
 
+export type ConversationalIntent = "GREETING" | "ACKNOWLEDGEMENT" | "CLOSE";
+
 function normalized(value: string): string {
   return value.trim().toLowerCase().replace(/\s+/g, " ");
 }
@@ -36,6 +38,26 @@ function present(value: unknown): string | null {
 export function isAcknowledgement(question: string): boolean {
   const value = normalized(question).replace(/[.!?]+$/, "");
   return /^(?:okay|ok|sounds good|great|perfect|awesome|got it|thanks?|thank you(?: so much)?|cool|works for me|that works)$/i.test(value);
+}
+
+function withoutTerminalPunctuation(question: string): string {
+  return normalized(question).replace(/[.!?]+$/, "");
+}
+
+export function isConversationalGreeting(question: string): boolean {
+  return /^(?:hi|hello|hey)(?: there)?$|^good (?:morning|afternoon|evening)$|^how are you(?: doing)?$/i.test(withoutTerminalPunctuation(question));
+}
+
+export function isConversationalClose(question: string): boolean {
+  return /^(?:bye|goodbye|see you|see ya|take care|have a good day|thanks,? bye|thank you,? bye)$/i.test(withoutTerminalPunctuation(question));
+}
+
+/** Classify short social turns before any business-intent classifier runs. */
+export function classifyConversationalIntent(question: string): ConversationalIntent | null {
+  if (isConversationalClose(question)) return "CLOSE";
+  if (isAcknowledgement(question)) return "ACKNOWLEDGEMENT";
+  if (isConversationalGreeting(question)) return "GREETING";
+  return null;
 }
 
 export function answerConversationAcknowledgement(

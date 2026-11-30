@@ -265,7 +265,7 @@ import { validateWorkflowTenantIsolation, workflowIsolationMessage, type Workflo
 import { buildCanonicalBusinessModel, createBusinessContextSnapshot, type BusinessContextSnapshot } from "./business-context.js";
 import { preserveWorkflowGoal } from "./workflow-goal.js";
 import { extractWebsitePricingCandidates } from "./pricing-extraction.js";
-import { answerConversationAcknowledgement, answerConversationStateQuestion, type ConversationStateSnapshot } from "./conversation-state.js";
+import { answerConversationAcknowledgement, answerConversationStateQuestion, classifyConversationalIntent, type ConversationStateSnapshot } from "./conversation-state.js";
 import { buildExecutiveAnalytics } from "./executive-analytics.js";
 import {
   customerSafeFallbacks,
@@ -9508,33 +9508,43 @@ async function answerQuestion(
     llmTotalMs: 0,
   };
   const initialIntent = classifyQuestionIntent(question);
-  const existingGap = business.knowledgeGaps.get(question.toLowerCase().replace(/\s+/g, " ").trim());
-  const approvedGap = resolvedKnowledgeAnswer(business, question, initialIntent);
-  const qnaLookupStartedAt = performance.now();
-  const qnaMatch = findCompatibleQna(question, business.qnas, 0.78);
-  const qnaLookupLatencyMs = Math.max(0, Math.round(performance.now() - qnaLookupStartedAt));
-  if (/^(hi|hello|hey|good morning|good afternoon|good evening|thanks|thank you)\b[.!? ]*$/i.test(question.trim())) {
+  const conversationalTurn = classifyConversationalIntent(question);
+  // Social turns are resolved before Q&A lookup or retrieval. This keeps a
+  // greeting/close from being treated as an ungrounded business answer by the
+  // verified-answer validator.
+  if (conversationalTurn) {
     const modelUsage: ModelUsage = {
       route: "tier0",
       model: null,
-      reason: "deterministic_greeting",
+      reason: `deterministic_${conversationalTurn.toLowerCase()}`,
       inputTokens: 0,
       outputTokens: 0,
       estimatedCostUsd: 0,
       latencyMs: 0,
     };
+    const answer = conversationalTurn === "GREETING"
+      ? canonicalizeCustomerCopy(business, business.agentConfig.welcomeMessage)
+      : conversationalTurn === "CLOSE"
+        ? "Take care — have a good day."
+        : answerConversationAcknowledgement(question) ?? "Sounds good — let me know if you need anything else.";
     return {
-      answer: canonicalizeCustomerCopy(business, business.agentConfig.welcomeMessage),
+      answer,
       grounded: false,
       citations: [],
       knowledgeGap: null,
       confidenceScore: 1,
       confidenceBand: "high" as const,
-      retrieval: { mode: "tier0_greeting", candidateCount: 0, topScore: 1, ...modelUsage },
+      retrieval: { mode: "tier0_conversation", candidateCount: 0, topScore: 1, ...modelUsage },
       modelUsage,
+      fallbackEligible: false,
       performance: { ...performanceTiming, backendTotalMs: performance.now() - answerStartedAt },
     };
   }
+  const existingGap = business.knowledgeGaps.get(question.toLowerCase().replace(/\s+/g, " ").trim());
+  const approvedGap = resolvedKnowledgeAnswer(business, question, initialIntent);
+  const qnaLookupStartedAt = performance.now();
+  const qnaMatch = findCompatibleQna(question, business.qnas, 0.78);
+  const qnaLookupLatencyMs = Math.max(0, Math.round(performance.now() - qnaLookupStartedAt));
   if (approvedGap?.approvedAnswer && approvedGap.answerMode === "fixed_response") {
     const modelUsage: ModelUsage = {
       route: "tier0",
@@ -9691,6 +9701,7 @@ async function answerQuestion(
       grounded: false,
       citations: [],
       knowledgeGap: existingGap ?? null,
+      fallbackEligible: true,
       confidenceScore: 0,
       confidenceBand: "low" as const,
       retrieval: { mode: "policy_requires_verified_evidence", intent: initialIntent, candidateCount: 0, topScore: 0, ...modelUsage },
@@ -9808,6 +9819,7 @@ async function answerQuestion(
       grounded: false,
       citations: [],
       knowledgeGap: gap,
+      fallbackEligible: true,
       quickActions: [knowledgeGapContactAction],
       confidenceScore: 0,
       confidenceBand: "low" as const,
@@ -10023,6 +10035,7 @@ async function answerQuestion(
       grounded: false,
       citations: [],
       knowledgeGap: gap,
+      fallbackEligible: true,
       quickActions: [knowledgeGapContactAction],
       confidenceScore,
       confidenceBand,
@@ -10087,6 +10100,7 @@ type ActionFormSchema = {
 type ConversationAnswerResult = Omit<AnswerResult, "failure" | "action"> & {
   customerCopyRewritten?: boolean;
   customerCopyRewriteReason?: "internal_terminology";
+  fallbackEligible?: boolean;
   recommendation?: {
     recommendedPlan: string;
     verifiedPrice: string | null;
@@ -10169,6 +10183,7 @@ function temporaryConversationAnswer(
 function conversationStateAnswer(
   answer: string,
   kind: string,
+  retrievalMode = "conversation_state",
 ): ConversationAnswerResult {
   const modelUsage: ModelUsage = {
     route: "tier0",
@@ -10187,7 +10202,7 @@ function conversationStateAnswer(
     confidenceScore: 1,
     confidenceBand: "high",
     retrieval: {
-      mode: "conversation_state",
+      mode: retrievalMode,
       intent: "general",
       candidateCount: 0,
       topScore: 1,
@@ -10202,9 +10217,12 @@ function finalizeCustomerResponse(
   input: ConversationAnswerResult,
   business?: Business,
 ): ConversationAnswerResult {
-  const route: "state" | "workflow" | "provider" | "knowledge" | "generative" | "handoff" | "system" =
-    input.retrieval.mode === "conversation_state"
-      ? "state"
+  const conversationalMode = input.retrieval.mode === "tier0_conversation" || input.retrieval.mode === "tier0_greeting";
+  const route: "conversation" | "state" | "workflow" | "provider" | "knowledge" | "generative" | "handoff" | "system" =
+    conversationalMode
+      ? "conversation"
+      : input.retrieval.mode === "conversation_state"
+        ? "state"
       : input.handoff
         ? "handoff"
         : input.action
@@ -10213,9 +10231,12 @@ function finalizeCustomerResponse(
             ? "generative"
             : input.failure
               ? "system"
-              : input.knowledgeGap
-                ? "system"
-                : "knowledge";
+              : input.fallbackEligible === true
+                ? "knowledge"
+                : input.knowledgeGap
+                  ? "system"
+                  : "knowledge";
+  const fallbackEligible = input.fallbackEligible ?? (route === "knowledge" || route === "generative");
   const validation = validateCustomerResponse({
     question,
     answer: input.answer,
@@ -10224,6 +10245,7 @@ function finalizeCustomerResponse(
     grounded: input.grounded,
     confidenceScore: input.confidenceScore,
     citations: input.citations,
+    fallbackEligible,
     hasReliableEvidence: route === "knowledge" || route === "generative"
       ? input.grounded === true || input.citations.length > 0
       : undefined,
@@ -10245,6 +10267,8 @@ function finalizeCustomerResponse(
             ? "ANSWER_RENDER_FAILURE"
             : null),
     validationLatencyMs: validation.latencyMs,
+    fallbackEligible,
+    fallbackUsed: !validation.accepted,
   };
   if (validation.accepted) return {
     ...input,
@@ -13435,6 +13459,13 @@ function recentExperienceBehavior(business: Business, conversationId: string): {
   };
 }
 
+function likelyDuplicateConversationSubmission(conversation: Conversation, question: string): boolean {
+  const previous = [...conversation.messages].reverse().find((message) => message.role === "user");
+  if (!previous || normalizeImprovementQuestion(previous.content) !== normalizeImprovementQuestion(question)) return false;
+  const previousAt = Date.parse(previous.createdAt);
+  return Number.isFinite(previousAt) && Date.now() - previousAt <= 15_000;
+}
+
 function experienceAssessmentForTurn(
   business: Business,
   conversation: Conversation,
@@ -13454,6 +13485,7 @@ function experienceAssessmentForTurn(
   return assessExperienceSignals({
     message: userContent,
     previousUserMessages: conversation.messages.filter((message) => message.role === "user").map((message) => message.content),
+    duplicateSubmission: likelyDuplicateConversationSubmission(conversation, userContent),
     workflow: {
       stepId: currentStepId,
       sameStepAttempts: priorTraceCount,
@@ -13474,11 +13506,22 @@ function experienceAssessmentForTurn(
   });
 }
 
+function frustrationSeverityForTelemetry(assessment: ExperienceSignalAssessment | null | undefined): "NONE" | "low" | "medium" | "high" | "critical" {
+  if (!assessment?.signals.length) return "NONE";
+  const rank = { low: 1, medium: 2, high: 3, critical: 4 } as const;
+  return assessment.signals.reduce((highest, signal) => rank[signal.severity] > rank[highest as keyof typeof rank] ? signal.severity : highest, "low" as "low" | "medium" | "high" | "critical");
+}
+
+function retrievalAttemptedForResult(result: ConversationAnswerResult): boolean {
+  return !["tier0_greeting", "tier0_conversation", "approved_answer", "conversation_state", "action_flow", "handoff", "temporary_failure"].includes(result.retrieval.mode);
+}
+
 function applyExperienceRuntimeAdaptation(
   result: ConversationAnswerResult,
   assessment: ExperienceSignalAssessment,
 ): ConversationAnswerResult {
   if (!assessment.signals.length || result.silent || result.handoff) return result;
+  if (result.retrieval.reason?.startsWith("experience_recovery_")) return result;
   if (assessment.runtimeAdaptation.strategy === "politely_end") {
     return {
       ...result,
@@ -13493,7 +13536,7 @@ function applyExperienceRuntimeAdaptation(
       primaryCta: undefined,
     };
   }
-  if (assessment.runtimeAdaptation.strategy === "calm_boundary") {
+  if (assessment.runtimeAdaptation.strategy === "calm_boundary" || assessment.runtimeAdaptation.strategy === "offer_human") {
     return {
       ...result,
       answer: "I understand you’re frustrated. I’m here to help if you want to continue. Tell me what went wrong, or ask for a team member.",
@@ -13512,17 +13555,7 @@ function applyExperienceRuntimeAdaptation(
   }
   let adapted = result;
   if (assessment.runtimeAdaptation.acknowledge && adapted.answer.trim()) {
-    const prefix = assessment.runtimeAdaptation.strategy === "offer_human"
-      ? assessment.likelyCause === "repeated_questions"
-        ? "I may have made you repeat yourself. I’ll keep the details you’ve already shared. "
-        : assessment.likelyCause === "incorrect_answer"
-          ? "Thanks for correcting me. I’ll use the information you already gave me. "
-          : assessment.likelyCause === "workflow_friction"
-            ? "I’ve lost the thread. I’ll keep the details you already shared and get you unstuck. "
-            : assessment.likelyCause === "action_failure" || assessment.likelyCause === "provider_unavailable"
-              ? "That didn’t complete as expected. I’ll keep your details and help with the next step. "
-              : "I can see this isn’t getting you where you need to go. "
-      : assessment.runtimeAdaptation.strategy === "acknowledge_and_recover"
+    const prefix = assessment.runtimeAdaptation.strategy === "acknowledge_and_recover"
         ? "I understand this has been frustrating. "
         : "Let me simplify this. ";
     if (!adapted.answer.startsWith(prefix.trim())) adapted = { ...adapted, answer: `${prefix}${adapted.answer}` };
@@ -13752,12 +13785,14 @@ async function recordConversationDecisionTrace(
   conversation: Conversation,
   context: ConversationDecisionTraceContext,
   result: ConversationAnswerResult,
+  assessment: ExperienceSignalAssessment | null = null,
 ): Promise<void> {
   const actionAfter = conversation.actionState
     ? business.actions.find((candidate) => candidate.id === conversation.actionState?.actionId) ?? null
     : null;
   const stateAfter = conversation.actionState ?? null;
   const provider = providerTrace(actionAfter ?? context.actionBefore, stateAfter, result.actionDelivery);
+  const resultRetrieval = asRecord(result.retrieval);
   const runtimeBefore = buildConversationRuntimeState({
     businessId: business.id,
     conversationId: conversation.id,
@@ -13796,17 +13831,39 @@ async function recordConversationDecisionTrace(
     trace_version: 2,
     turn_id: context.turnId,
     route: context.orchestration.route,
+    final_route: context.orchestration.route,
+    finalRoute: context.orchestration.route,
     confidence: context.orchestration.confidence,
+    intent: context.orchestration.detectedConversationalIntent ?? context.orchestration.conversationalIntent,
+    detected_conversational_intent: context.orchestration.detectedConversationalIntent,
     conversational_intent: context.orchestration.conversationalIntent,
     action_intent: context.orchestration.actionIntent,
+    explicit_intent: context.orchestration.actionIntent,
+    explicitIntent: context.orchestration.actionIntent,
     request_mode: context.orchestration.requestMode,
     reason: context.orchestration.reason,
+    active_workflow_state: context.stateBefore?.status ?? null,
+    activeWorkflowState: context.stateBefore?.status ?? null,
     pending_step_id: context.orchestration.pendingStepId,
+    pendingStep: context.orchestration.pendingStepId,
     resolver_status: context.orchestration.resolver?.status ?? null,
     resolver_method: context.orchestration.resolver?.method ?? null,
     resolver_canonical_value: context.orchestration.resolver?.canonicalValue ?? null,
     resolver_confidence: context.orchestration.resolver?.confidence ?? null,
     general_router_bypassed: context.orchestration.generalRouterBypassed,
+    frustration_severity: frustrationSeverityForTelemetry(assessment),
+    frustration_score: assessment?.frustrationScore ?? 0,
+    frustration_evidence: assessment?.signals.map((signal) => ({ type: signal.type, reason: signal.reason, severity: signal.severity })) ?? [],
+    frustrationSeverity: frustrationSeverityForTelemetry(assessment),
+    frustrationEvidence: assessment?.signals.map((signal) => ({ type: signal.type, reason: signal.reason, severity: signal.severity })) ?? [],
+    retrieval_attempted: retrievalAttemptedForResult(result),
+    fallback_eligible: resultRetrieval.fallbackEligible === true,
+    fallback_used: resultRetrieval.fallbackUsed === true,
+    recovery_activated: assessment?.runtimeAdaptation.strategy !== undefined && assessment.runtimeAdaptation.strategy !== "none",
+    retrievalAttempted: retrievalAttemptedForResult(result),
+    fallbackEligible: resultRetrieval.fallbackEligible === true,
+    fallbackUsed: resultRetrieval.fallbackUsed === true,
+    recoveryActivated: assessment?.runtimeAdaptation.strategy !== undefined && assessment.runtimeAdaptation.strategy !== "none",
     workflow_resolver: context.orchestration.resolver
       ? {
         pending_step_id: context.orchestration.pendingStepId,
@@ -13830,6 +13887,8 @@ async function recordConversationDecisionTrace(
       ? { lookup_steps: provider.lookupSteps, capabilities: provider.capabilities, action_delivery: provider.actionDelivery }
       : null,
     workflow_state_after: snapshotConversationWorkflowState(stateAfter),
+    workflowStateBefore: snapshotConversationWorkflowState(context.stateBefore),
+    workflowStateAfter: snapshotConversationWorkflowState(stateAfter),
     runtime_state_before: safeConversationRuntimeState(runtimeBefore),
     runtime_state_after: safeConversationRuntimeState(runtimeAfter),
     cta_action_selected: ctaActionSelected,
@@ -13869,7 +13928,7 @@ async function persistConversationExchange(
     correlationId: traceContext?.turnId ?? null,
   });
   recordAnswer(result.modelUsage.latencyMs);
-  if (!result.grounded && result.retrieval.mode !== "tier0_greeting" && result.retrieval.mode !== "approved_answer" && result.retrieval.mode !== "conversation_state") recordLowConfidenceFallback();
+  if (!result.grounded && !["tier0_greeting", "tier0_conversation", "approved_answer", "conversation_state"].includes(result.retrieval.mode)) recordLowConfidenceFallback();
   const now = new Date().toISOString();
   const userMessage: Message = { id: clientMessageId ?? randomUUID(), role: "user", content: userContent, createdAt: now };
   const assistantMessage: Message | null = result.silent ? null : {
@@ -13927,7 +13986,7 @@ async function persistConversationExchange(
   }
   if (traceContext) {
     try {
-      await recordConversationDecisionTrace(business, conversation, traceContext, result);
+      await recordConversationDecisionTrace(business, conversation, traceContext, result, experienceAssessment);
     } catch (error) {
       // Decision traces are diagnostic metadata. They must never turn a
       // successful customer response into a failed request.
@@ -14042,9 +14101,18 @@ async function recordConversationQuestionUnlocked(business: Business, conversati
       : null,
   });
   if (acknowledgementAnswer) {
-    const acknowledgementResult = conversationStateAnswer(acknowledgementAnswer, "acknowledgement");
+    const acknowledgementResult = conversationStateAnswer(acknowledgementAnswer, "acknowledgement", "tier0_conversation");
     if (activeWorkflow) acknowledgementResult.action = actionStatePayload(activeWorkflow.action, activeWorkflow.state);
     return persistTurn(acknowledgementResult);
+  }
+  const detectedConversationalIntent = classifyConversationalIntent(question);
+  if (detectedConversationalIntent === "GREETING" || detectedConversationalIntent === "CLOSE") {
+    const answer = detectedConversationalIntent === "GREETING"
+      ? canonicalizeCustomerCopy(business, business.agentConfig.welcomeMessage)
+      : "Take care — have a good day.";
+    const conversationalResult = conversationStateAnswer(answer, detectedConversationalIntent.toLowerCase(), "tier0_conversation");
+    if (activeWorkflow) conversationalResult.action = actionStatePayload(activeWorkflow.action, activeWorkflow.state);
+    return persistTurn(conversationalResult);
   }
   // Session/lead state outranks workflow, provider, retrieval, and generation.
   // Questions about the visitor's own details must never be answered from
@@ -14061,6 +14129,7 @@ async function recordConversationQuestionUnlocked(business: Business, conversati
   const recoveryAssessment = assessExperienceSignals({
     message: question,
     previousUserMessages: conversation.messages.filter((message) => message.role === "user").map((message) => message.content),
+    duplicateSubmission: likelyDuplicateConversationSubmission(conversation, question),
     workflow: {
       stepId: conversation.actionState?.currentStepId ?? null,
       sameStepAttempts: conversation.actionState?.currentStepId
@@ -14077,7 +14146,9 @@ async function recordConversationQuestionUnlocked(business: Business, conversati
   // A standalone abusive turn is a recovery interaction, not a knowledge
   // query. Keep workflow state intact, but do not spend a retrieval/model
   // turn generating an answer that will be discarded by the recovery layer.
-  if ((recoveryAssessment.runtimeAdaptation.strategy === "calm_boundary" || recoveryAssessment.runtimeAdaptation.strategy === "politely_end")
+  if ((recoveryAssessment.runtimeAdaptation.strategy === "calm_boundary"
+    || recoveryAssessment.runtimeAdaptation.strategy === "politely_end"
+    || recoveryAssessment.runtimeAdaptation.strategy === "offer_human")
     && orchestration.route !== "HUMAN_HANDOFF"
     && orchestration.reason !== "explicit_workflow_exit") {
     return persistTurn(experienceRecoveryAnswer(recoveryAssessment, activeWorkflow));
@@ -14146,7 +14217,7 @@ async function recordConversationQuestionUnlocked(business: Business, conversati
       handoff: { status: statusAfterProcessing, reason: "Human takeover is active" },
     };
   }
-  if (activeWorkflow && conversation.actionState) {
+  if (activeWorkflow && conversation.actionState && orchestration.route !== "CONVERSATIONAL") {
     const loop = observeWorkflowLoop(conversation.actionState.loopGuard, {
       stateBefore: traceContext.stateBefore,
       stateAfter: conversation.actionState,
@@ -20699,7 +20770,7 @@ function isKnowledgeEvaluationMessage(message: Message): boolean {
   // These are conversation/system events, not evidence about knowledge
   // quality. They intentionally carry deterministic retrieval metadata for
   // observability, but must never enter the owner-facing Quality queue.
-  if (["tier0_greeting", "handoff", "action_flow"].includes(message.retrieval.mode)) return false;
+  if (["tier0_greeting", "tier0_conversation", "handoff", "action_flow"].includes(message.retrieval.mode)) return false;
   if (["deterministic_greeting", "deterministic_handoff", "deterministic_action_flow"].includes(message.retrieval.reason ?? "")) return false;
   return true;
 }
