@@ -35,12 +35,22 @@ test("website action extraction records safe evidence and keeps uncertain candid
   `;
   const candidates = extractWebsiteActions(html, "https://dental.example.test/");
   assert.equal(candidates.find((item) => item.actionType === "request_demo")?.destination?.url, "https://dental.example.test/start");
-  assert.equal(candidates.find((item) => item.actionType === "external_booking")?.provider, "bookeo.com");
+  assert.equal(candidates.find((item) => item.actionType === "external_booking")?.provider, null);
   const emergency = candidates.find((item) => item.actionType === "call_emergency");
   assert.equal(emergency?.safetyPolicy, "healthcare_emergency");
   assert.equal(emergency?.enabled, true);
   assert.equal(extractWebsiteActions(`<a href="tel:(813)%20636-9400">Call</a>`, "https://example.test/").find((item) => item.actionType === "call_business")?.destination?.url, "tel:8136369400");
   assert.ok(candidates.every((item) => item.evidence.length > 0 && item.confidence > 0));
+});
+
+test("external URL destinations remain links regardless of hostname", () => {
+  const candidates = extractWebsiteActions(
+    '<a href="https://app.huddlemate.ai/signup">Try HuddleMate Free</a><a href="https://booking.example.com/start">Book an appointment</a>',
+    "https://huddlemate.ai/",
+  );
+  assert.equal(candidates.find((item) => /huddlemate/i.test(item.label))?.destination?.url, "https://app.huddlemate.ai/signup");
+  assert.equal(candidates.find((item) => /huddlemate/i.test(item.label))?.provider, null);
+  assert.equal(candidates.find((item) => item.destination?.url === "https://booking.example.com/start")?.provider, null);
 });
 
 test("software free-trial CTAs become the business-specific primary recommendation", () => {

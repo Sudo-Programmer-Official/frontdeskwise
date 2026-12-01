@@ -757,7 +757,11 @@ test("Workflows exposes an owner-safe step builder connected to Actions", () => 
   assert.match(apiServer, /workflowOwnerSchemaDiagnostics/);
   assert.match(apiServer, /allowStaleContextVersion: true/);
   assert.match(workflowIsolation, /allowStaleContextVersion/);
-  assert.match(workflowWorkspace, /businessContext: props\.businessContext \?\? workflowContextPayload/);
+  assert.match(workflowWorkspace, /businessContext: generationContext\.businessContext \?\? workflowContextPayload/);
+  assert.match(workflowWorkspace, /resetWorkflowForBusinessChange/);
+  assert.match(workflowWorkspace, /crossBusinessMismatchDetected/);
+  assert.match(apiServer, /workflow_generation_integrity_mismatch/);
+  assert.match(apiServer, /Workflow generation telemetry/);
   assert.match(workflowWorkspace, /props\.workflows/);
   assert.match(workflowWorkspace, /emit\("open-workflow", savedWorkflow\.workflowId/);
   assert.match(workflowWorkspace, /workflows\/\$\{encodeURIComponent/);

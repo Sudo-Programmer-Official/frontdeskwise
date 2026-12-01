@@ -39,6 +39,7 @@ const createWorkflowDescription = ref("");
 const createWorkflowLoading = ref(false);
 const createWorkflowError = ref("");
 const createWorkflowRequestId = ref("");
+const priorModalBusinessId = ref(null);
 const createNewActionOpen = ref(false);
 const createNewActionName = ref("");
 const createNewActionDescription = ref("");
@@ -157,9 +158,13 @@ function asWorkflowAction(value) {
 function workflowIdentity(workflow) {
     return workflow.workflowId?.trim() || workflow.id;
 }
+function belongsToCurrentBusiness(record) {
+    const businessId = currentBusinessScopeId.value;
+    return !businessId || !record.businessId || record.businessId === businessId;
+}
 const allActions = computed(() => {
-    const actions = props.actions.map(asWorkflowAction).filter((action) => Boolean(action));
-    const localAction = locallyCreatedAction.value;
+    const actions = props.actions.map(asWorkflowAction).filter((action) => Boolean(action)).filter(belongsToCurrentBusiness);
+    const localAction = locallyCreatedAction.value && belongsToCurrentBusiness(locallyCreatedAction.value) ? locallyCreatedAction.value : null;
     if (!localAction)
         return actions;
     const existingIndex = actions.findIndex((action) => action.id === localAction.id);
@@ -179,8 +184,8 @@ const allActions = computed(() => {
     return merged;
 });
 const authoritativeWorkflows = computed(() => {
-    const workflows = props.workflows.map(asWorkflowAction).filter((workflow) => Boolean(workflow));
-    const localWorkflow = locallyCreatedAction.value?.steps?.length ? locallyCreatedAction.value : null;
+    const workflows = props.workflows.map(asWorkflowAction).filter((workflow) => Boolean(workflow)).filter(belongsToCurrentBusiness);
+    const localWorkflow = locallyCreatedAction.value?.steps?.length && belongsToCurrentBusiness(locallyCreatedAction.value) ? locallyCreatedAction.value : null;
     if (!localWorkflow)
         return workflows;
     const existingIndex = workflows.findIndex((workflow) => workflowIdentity(workflow) === workflowIdentity(localWorkflow));
@@ -247,8 +252,22 @@ function actionCanStartWorkflow(action) {
     return Boolean(action.completion && typeof action.completion === "object" && !Array.isArray(action.completion));
 }
 function actionProvider(action) {
-    const provider = action?.provider?.trim() || action?.capability?.provider?.trim();
+    if (!action || actionCompletionType(action) !== "provider" || action.executionMode !== "PROVIDER_FLOW")
+        return null;
+    const provider = action.capability?.provider?.trim() || action.provider?.trim();
     return provider ? provider.toLowerCase() : null;
+}
+function actionCompletionType(action) {
+    if (!action)
+        return "collect_details";
+    const completion = workflowCompletion(action);
+    if (action.executionMode === "PROVIDER_FLOW")
+        return "provider";
+    if (action.executionMode === "DIRECT_LINK" || Boolean(action.destination?.url || completion.linkUrl))
+        return "link";
+    if (action.capability?.completionType === "provider")
+        return "provider";
+    return action.capability?.completionType ?? "collect_details";
 }
 function actionProviderConnected(action) {
     const provider = actionProvider(action);
@@ -698,14 +717,19 @@ function resizeWorkflowGoalEditor(target = workflowAssistInput.value) {
 function syncWorkflowGoalEditor() {
     void nextTick(() => resizeWorkflowGoalEditor());
 }
-function defaultBusinessWorkflowDescription() {
-    const businessName = props.businessContext?.businessName?.trim() || props.businessName?.trim() || "this business";
-    const businessEvidence = `${businessName} ${props.businessContext?.summary ?? ""}`;
-    if (/swim/i.test(businessEvidence))
-        return ENROLLMENT_WORKFLOW_GOAL;
-    const businessType = props.businessContext?.businessType?.trim() && props.businessContext.businessType !== "Unknown"
-        ? props.businessContext.businessType.trim().toLowerCase()
-        : "business";
+function defaultBusinessWorkflowDescription(action) {
+    const scopeId = currentBusinessScopeId.value;
+    const contextMatchesScope = !props.businessContext?.businessId || !scopeId || props.businessContext.businessId === scopeId;
+    const businessName = (contextMatchesScope ? props.businessContext?.businessName?.trim() : "") || props.businessName?.trim() || "this business";
+    const completion = action ? workflowCompletion(action) : {};
+    const completionUrl = action?.destination?.url || (typeof completion.linkUrl === "string" ? completion.linkUrl : "");
+    if (action && actionCompletionType(action) === "link" && completionUrl) {
+        return `Help visitors understand whether ${businessName} fits their use case, answer verified questions about features, pricing, and supporting context, and guide interested visitors to the verified ${action.name} signup or next-step page at ${completionUrl}.`;
+    }
+    if (action?.description?.trim() && actionCompletionType(action) === "provider")
+        return action.description.trim();
+    const rawBusinessType = contextMatchesScope ? props.businessContext?.businessType?.trim() ?? "" : "";
+    const businessType = rawBusinessType && rawBusinessType !== "Unknown" ? rawBusinessType.toLowerCase() : "business";
     return `Help visitors understand whether ${businessName} is a good fit. First ask what kind of ${businessType} they run and what they are mainly trying to improve. Match verified capabilities, explain the fit briefly, show verified pricing when relevant, and use the approved primary conversion action. Offer a demo request only when explicitly requested and hand off account or human-help questions.`;
 }
 function workflowCompletion(action) {
@@ -752,8 +776,7 @@ function updateCreateWorkflowNameSuggestion(force = false) {
     createWorkflowNameSuggestion.value = suggestion;
 }
 function openCreateWorkflow(actionId) {
-    if (!createWorkflowOpen.value)
-        createWorkflowRequestId.value = "";
+    resetCreateWorkflowState();
     createWorkflowOpen.value = true;
     createWorkflowMode.value = "action";
     createWorkflowError.value = "";
@@ -764,18 +787,49 @@ function openCreateWorkflow(actionId) {
         ?? eligibleActions.value[0]?.id
         ?? "";
     createWorkflowTemplateKey.value = "lead";
-    createWorkflowDescription.value = defaultBusinessWorkflowDescription();
     if (!requestedActionId && suggestedCreateWorkflowAction.value)
         createWorkflowActionId.value = suggestedCreateWorkflowAction.value.id;
+    createWorkflowDescription.value = defaultBusinessWorkflowDescription(selectedCreateWorkflowAction.value);
     updateCreateWorkflowNameSuggestion(true);
 }
 function closeCreateWorkflow() {
     if (createWorkflowLoading.value)
         return;
+    resetCreateWorkflowState();
     createWorkflowOpen.value = false;
-    createNewActionOpen.value = false;
+}
+function resetCreateWorkflowState() {
+    createWorkflowMode.value = "action";
+    createWorkflowActionId.value = "";
+    createWorkflowTemplateKey.value = "lead";
+    clearCreateWorkflowFields();
+}
+function clearCreateWorkflowFields() {
+    createWorkflowName.value = "";
+    createWorkflowNameSuggestion.value = "";
+    createWorkflowDescription.value = "";
     createWorkflowError.value = "";
     createWorkflowRequestId.value = "";
+    createNewActionOpen.value = false;
+    createNewActionName.value = "";
+    createNewActionDescription.value = "";
+    workflowGenerationKey.value = "";
+}
+function resetWorkflowForBusinessChange(previousBusinessId) {
+    if (createWorkflowOpen.value && previousBusinessId)
+        priorModalBusinessId.value = previousBusinessId;
+    resetCreateWorkflowState();
+    createWorkflowOpen.value = false;
+    locallyCreatedAction.value = null;
+    hiddenWorkflowIds.value = new Set();
+    selectedWorkflowId.value = "";
+    workflowDraft.value = null;
+    draftSourceId = "";
+    draftIsDirty.value = false;
+    selectedStepIndex.value = -1;
+    workflowSaveError.value = "";
+    workflowSaveMessage.value = "";
+    workflowGenerationKey.value = "";
 }
 function selectCreateWorkflowMode(mode) {
     createWorkflowMode.value = mode;
@@ -783,7 +837,7 @@ function selectCreateWorkflowMode(mode) {
     if (mode === "template")
         createWorkflowDescription.value = workflowNameForTemplate(createWorkflowTemplateKey.value);
     if (mode === "describe" && !createWorkflowDescription.value.trim())
-        createWorkflowDescription.value = defaultBusinessWorkflowDescription();
+        createWorkflowDescription.value = defaultBusinessWorkflowDescription(selectedCreateWorkflowAction.value);
     if (mode === "describe" && suggestedCreateWorkflowAction.value)
         createWorkflowActionId.value = suggestedCreateWorkflowAction.value.id;
     updateCreateWorkflowNameSuggestion();
@@ -805,10 +859,16 @@ function closeNewActionFlow() {
     createWorkflowError.value = "";
 }
 function workflowGenerationContext(action) {
-    const businessName = props.businessContext?.businessName?.trim() || props.businessName?.trim() || "";
+    const businessId = currentBusinessScopeId.value ?? undefined;
+    const contextMatchesScope = !props.businessContext?.businessId || !businessId || props.businessContext.businessId === businessId;
+    const businessContext = contextMatchesScope ? props.businessContext : undefined;
+    const completion = workflowCompletion(action);
+    const completionUrl = action.destination?.url || (typeof completion.linkUrl === "string" ? completion.linkUrl : undefined);
+    const completionType = actionCompletionType(action);
+    const businessName = businessContext?.businessName?.trim() || props.businessName?.trim() || "";
     return {
         organizationId: props.organizationId ?? props.businessContext?.organizationId,
-        businessId: props.businessContext?.businessId,
+        businessId,
         workflowId: action.id,
         actionId: action.id,
         contextVersion: props.businessContext?.contextVersion,
@@ -816,11 +876,25 @@ function workflowGenerationContext(action) {
         actionType: action.actionType,
         actionName: action.name,
         actionDescription: action.description,
-        availableActionTypes: allActions.value.map((candidate) => candidate.actionType || candidate.key),
-        availableProviders: props.integrations.filter((integration) => integration.connectionStatus === "active").map((integration) => String(integration.provider ?? "")).filter(Boolean),
-        knownBusinessKnowledge: props.businessContext?.knowledgeSummary?.map((item) => item.value) ?? [],
+        availableActionTypes: [action.actionType || action.key],
+        availableProviders: completionType === "provider" && action.provider ? [action.provider] : [],
+        knownBusinessKnowledge: businessContext?.knowledgeSummary?.map((item) => item.value) ?? [],
         completionGoal: String(action.completion && (action.completion.message ?? action.completion.linkLabel ?? "")),
-        businessContext: props.businessContext ?? undefined,
+        completionType,
+        completionUrl,
+        completionLabel: typeof completion.linkLabel === "string" ? completion.linkLabel : action.name,
+        selectedAction: {
+            id: action.id,
+            key: action.key,
+            name: action.name,
+            description: action.description,
+            actionType: action.actionType,
+            executionMode: action.executionMode,
+            completionType,
+            destination: completionUrl ?? null,
+            provider: action.provider ?? null,
+        },
+        businessContext: businessContext ?? undefined,
         businessName,
     };
 }
@@ -874,25 +948,13 @@ function refreshWorkflowContext() {
     emit("refresh-workspace");
 }
 function generatedWorkflowFor(action) {
-    if (createWorkflowMode.value === "template") {
-        const template = workflowTemplates.find((candidate) => candidate.key === createWorkflowTemplateKey.value) ?? workflowTemplates[0];
-        const generated = generateWorkflow(template.description, [], workflowGenerationContext(action));
-        const steps = templateSteps(template.key);
-        const fields = generated.fields;
-        return {
-            name: template.label,
-            description: template.description,
-            steps,
-            fields,
-            executionMode: generated.executionMode,
-            provider: generated.provider,
-            validation: validateWorkflowGeneration({ steps, fields }),
-        };
-    }
-    const description = preserveWorkflowGoal(createWorkflowDescription.value) ?? defaultBusinessWorkflowDescription();
-    const generated = generateWorkflow(description, [], workflowGenerationContext(action));
+    const generationContext = workflowGenerationContext(action);
+    const description = createWorkflowMode.value === "template"
+        ? defaultBusinessWorkflowDescription(action)
+        : preserveWorkflowGoal(createWorkflowDescription.value) ?? defaultBusinessWorkflowDescription(action);
+    const generated = generateWorkflow(description, [], generationContext);
     return {
-        name: generated.name || "Workflow",
+        name: generated.name || (createWorkflowMode.value === "template" ? workflowNameForTemplate(createWorkflowTemplateKey.value) : "Workflow"),
         description: generated.description,
         steps: generated.steps,
         fields: generated.fields,
@@ -948,7 +1010,7 @@ async function createInlineAction() {
         locallyCreatedAction.value = payload.action;
         createWorkflowActionId.value = payload.action.id;
         createWorkflowMode.value = "describe";
-        createWorkflowDescription.value = defaultBusinessWorkflowDescription();
+        createWorkflowDescription.value = defaultBusinessWorkflowDescription(selectedCreateWorkflowAction.value);
         createNewActionOpen.value = false;
         emit("refresh");
     }
@@ -962,6 +1024,22 @@ async function createInlineAction() {
 async function createWorkflow() {
     if (createWorkflowLoading.value)
         return;
+    const activeBusinessId = currentBusinessScopeId.value;
+    const foreignLoadedRecord = activeBusinessId && [...props.actions, ...props.workflows]
+        .map(asWorkflowAction)
+        .find((record) => Boolean(record?.businessId && record.businessId !== activeBusinessId));
+    if (foreignLoadedRecord) {
+        reportWorkflowGenerationDiagnostics("cross-business-mismatch", {
+            organizationId: props.organizationId ?? null,
+            businessId: activeBusinessId,
+            actionId: foreignLoadedRecord.id,
+            priorModalBusinessId: priorModalBusinessId.value,
+            crossBusinessMismatchDetected: true,
+            foreignBusinessId: foreignLoadedRecord.businessId,
+        });
+        refreshWorkflowContext();
+        return;
+    }
     const action = allActions.value.find((candidate) => candidate.id === createWorkflowActionId.value);
     if (!action) {
         createWorkflowError.value = "Choose an action to connect to this workflow, or create one inline.";
@@ -986,10 +1064,18 @@ async function createWorkflow() {
         createWorkflowOpen.value = false;
         return;
     }
-    const createWorkflowBusinessId = props.selectedBusinessId ?? null;
-    const createWorkflowOrganizationId = props.organizationId ?? props.businessContext?.organizationId ?? null;
+    const createWorkflowBusinessId = currentBusinessScopeId.value;
+    const createWorkflowOrganizationId = props.organizationId ?? props.workspaceOrganizationId ?? props.businessContext?.organizationId ?? null;
     const tenantContext = workflowTenantContext(action, createWorkflowBusinessId, createWorkflowOrganizationId);
     if (!tenantContext.ok) {
+        reportWorkflowGenerationDiagnostics("cross-business-mismatch", {
+            organizationId: createWorkflowOrganizationId,
+            businessId: createWorkflowBusinessId,
+            actionId: action.id,
+            priorModalBusinessId: priorModalBusinessId.value,
+            crossBusinessMismatchDetected: true,
+            tenantContext,
+        });
         refreshWorkflowContext();
         return;
     }
@@ -1025,10 +1111,20 @@ async function createWorkflow() {
         nextAction.description = generated.description;
         nextAction.fields = generated.fields.length ? generated.fields : nextAction.fields;
         setWorkflowMetadata(nextAction, requestedWorkflowName || generated.name, clientRequestId);
-        if (generated.executionMode)
-            nextAction.executionMode = generated.executionMode;
-        if (generated.provider)
-            nextAction.provider = generated.provider;
+        if (actionCompletionType(action) === "link") {
+            // The approved Action owns the completion contract. Generated scaffolds
+            // may not turn a verified external URL into a provider flow.
+            nextAction.executionMode = action.executionMode || "DIRECT_LINK";
+            nextAction.provider = null;
+            nextAction.destination = clone(action.destination);
+        }
+        else {
+            if (generated.executionMode)
+                nextAction.executionMode = generated.executionMode;
+            if (generated.provider)
+                nextAction.provider = generated.provider;
+        }
+        const generationContext = workflowGenerationContext(action);
         const workflowContextPayload = {
             businessId: createWorkflowBusinessId,
             organizationId: createWorkflowOrganizationId,
@@ -1044,20 +1140,46 @@ async function createWorkflow() {
             businessId: createWorkflowBusinessId,
             organizationId: createWorkflowOrganizationId,
             workflowContext: workflowContextPayload,
-            businessContext: props.businessContext ?? workflowContextPayload,
+            businessContext: generationContext.businessContext ?? workflowContextPayload,
             workflowContextBusinessId: createWorkflowBusinessId,
             workflowContextOrganizationId: createWorkflowOrganizationId,
+            workflowTelemetry: {
+                organizationId: createWorkflowOrganizationId,
+                businessId: createWorkflowBusinessId,
+                actionId: action.id,
+                actionCompletionType: actionCompletionType(action),
+                businessBrainVersion: generationContext.contextVersion ?? generationContext.summaryVersion ?? null,
+                templateSelected: createWorkflowMode.value === "template" ? createWorkflowTemplateKey.value : null,
+                templateSource: createWorkflowMode.value === "template" ? "canonical_action_capability" : createWorkflowMode.value,
+                priorModalBusinessId: priorModalBusinessId.value,
+                crossBusinessMismatchDetected: false,
+            },
             ...(props.businessContext?.contextVersion !== undefined ? { workflowContextVersion: props.businessContext.contextVersion } : {}),
             ...(props.businessContext?.summaryVersion !== undefined ? { workflowContextSummaryVersion: props.businessContext.summaryVersion } : {}),
         };
         const requestTenantContext = workflowTenantContext(action, createWorkflowPayload.businessId, createWorkflowPayload.organizationId);
         if (!requestTenantContext.ok) {
+            reportWorkflowGenerationDiagnostics("cross-business-mismatch", {
+                organizationId: createWorkflowPayload.organizationId,
+                businessId: createWorkflowPayload.businessId,
+                actionId: action.id,
+                priorModalBusinessId: priorModalBusinessId.value,
+                crossBusinessMismatchDetected: true,
+                tenantContext: requestTenantContext,
+            });
             refreshWorkflowContext();
             return;
         }
         reportWorkflowGenerationDiagnostics("request", {
+            organizationId: createWorkflowPayload.organizationId,
             businessId: createWorkflowPayload.businessId,
             actionId: action.id,
+            actionCompletionType: actionCompletionType(action),
+            businessBrainVersion: generationContext.contextVersion ?? generationContext.summaryVersion ?? null,
+            templateSelected: createWorkflowMode.value === "template" ? createWorkflowTemplateKey.value : null,
+            templateSource: createWorkflowMode.value === "template" ? "canonical_action_capability" : createWorkflowMode.value,
+            priorModalBusinessId: priorModalBusinessId.value,
+            crossBusinessMismatchDetected: false,
             trace: workflowGenerationTrace(createWorkflowPayload),
         });
         const response = await fetch(props.apiUrl(`/api/v1/demo/${encodeURIComponent(props.demoSlug)}/workflows`), {
@@ -1078,7 +1200,14 @@ async function createWorkflow() {
         }
         const savedWorkflow = payload.workflow ?? payload.action;
         reportWorkflowGenerationDiagnostics("api-response", {
+            organizationId: createWorkflowPayload.organizationId,
             businessId: createWorkflowPayload.businessId,
+            actionId: action.id,
+            actionCompletionType: actionCompletionType(action),
+            businessBrainVersion: generationContext.contextVersion ?? generationContext.summaryVersion ?? null,
+            priorModalBusinessId: priorModalBusinessId.value,
+            crossBusinessMismatchDetected: false,
+            generatedWorkflowId: savedWorkflow.workflowId ?? savedWorkflow.id,
             reused: payload.reused ?? false,
             trace: workflowGenerationTrace(savedWorkflow),
         });
@@ -1188,6 +1317,22 @@ watch(selectedWorkflowId, (id) => {
     syncDraft(true);
 });
 watch(workflowDescription, syncWorkflowGoalEditor);
+watch(createWorkflowActionId, (actionId, previousActionId) => {
+    if (!createWorkflowOpen.value || !previousActionId || actionId === previousActionId)
+        return;
+    clearCreateWorkflowFields();
+    createWorkflowDescription.value = defaultBusinessWorkflowDescription(selectedCreateWorkflowAction.value);
+    updateCreateWorkflowNameSuggestion(true);
+});
+watch([currentBusinessScopeId, () => props.businessContext?.businessId, () => props.organizationId], ([businessId, contextBusinessId, organizationId], previous) => {
+    const previousBusinessId = String(previous?.[0] ?? previous?.[1] ?? "").trim() || null;
+    const nextBusinessId = String(businessId ?? contextBusinessId ?? "").trim() || null;
+    const previousOrganizationId = String(previous?.[2] ?? "").trim() || null;
+    const nextOrganizationId = String(organizationId ?? "").trim() || null;
+    if ((previousBusinessId && nextBusinessId && previousBusinessId !== nextBusinessId) || (previousOrganizationId && nextOrganizationId && previousOrganizationId !== nextOrganizationId)) {
+        resetWorkflowForBusinessChange(previousBusinessId);
+    }
+}, { flush: "sync" });
 watch(createWorkflowOpen, (isOpen) => {
     if (isOpen)
         void nextTick(() => resizeWorkflowGoalEditor());
@@ -1757,11 +1902,15 @@ function legacyTemplateSteps(key) {
 function applyTemplate(key) {
     if (!workflowDraft.value)
         return;
-    workflowDraft.value.steps = templateSteps(key);
+    const outcomeAction = workflowOutcomeAction.value ?? workflowDraft.value;
+    const generated = templateSteps(key, workflowGenerationContext(outcomeAction));
+    workflowDraft.value.steps = generated;
+    workflowDraft.value.fields = generateWorkflow(defaultBusinessWorkflowDescription(outcomeAction), [], workflowGenerationContext(outcomeAction)).fields;
     setWorkflowMetadata(workflowDraft.value, workflowNameForTemplate(key));
-    if (key === "enrollment") {
-        workflowDraft.value.executionMode = "PROVIDER_FLOW";
-        workflowDraft.value.provider = "jackrabbit";
+    if (actionCompletionType(outcomeAction) === "link") {
+        workflowDraft.value.executionMode = outcomeAction.executionMode || "DIRECT_LINK";
+        workflowDraft.value.provider = null;
+        workflowDraft.value.destination = clone(outcomeAction.destination);
     }
     selectedStepIndex.value = 0;
     showTemplatePicker.value = false;
@@ -1770,26 +1919,12 @@ function applyTemplate(key) {
 function generateStarter() {
     if (!workflowDraft.value)
         return;
-    const businessName = props.businessContext?.businessName?.trim() || props.businessName?.trim() || "";
-    const generationContext = {
-        organizationId: props.organizationId ?? props.businessContext?.organizationId,
-        businessId: props.businessContext?.businessId,
-        workflowId: workflowDraft.value.id,
-        actionId: workflowDraft.value.id,
-        contextVersion: props.businessContext?.contextVersion,
-        actionType: workflowDraft.value.actionType,
-        actionName: businessName ? `${businessName} workflow` : workflowDraft.value.name,
-        actionDescription: businessName ? defaultBusinessWorkflowDescription() : workflowDraft.value.description,
-        availableActionTypes: allActions.value.map((action) => action.actionType || action.key),
-        availableProviders: props.integrations.filter((integration) => integration.connectionStatus === "active").map((integration) => String(integration.provider ?? "")).filter(Boolean),
-        knownBusinessKnowledge: props.businessContext?.knowledgeSummary?.map((item) => item.value) ?? [],
-        completionGoal: String(workflowDraft.value.completion?.message ?? workflowDraft.value.completion?.linkLabel ?? ""),
-        businessContext: props.businessContext ?? undefined,
-    };
+    const outcomeAction = workflowOutcomeAction.value ?? workflowDraft.value;
+    const generationContext = workflowGenerationContext(outcomeAction);
     workflowGenerationKey.value = workflowGenerationCacheKey(generationContext);
-    const ownerGoal = workflowDraft.value.key === "enroll_child"
+    const ownerGoal = outcomeAction.key === "enroll_child"
         ? ENROLLMENT_WORKFLOW_GOAL
-        : preserveWorkflowGoal(workflowDescription.value) ?? defaultBusinessWorkflowDescription();
+        : preserveWorkflowGoal(workflowDescription.value) ?? defaultBusinessWorkflowDescription(outcomeAction);
     const result = generateWorkflow(ownerGoal, [], generationContext);
     if (!result.validation.ok) {
         reportWorkflowGenerationDiagnostics("editor-validation", {
@@ -1805,10 +1940,17 @@ function generateStarter() {
     workflowDraft.value.steps = result.steps;
     workflowDraft.value.fields = result.fields;
     setWorkflowMetadata(workflowDraft.value, result.name);
-    if (result.executionMode)
-        workflowDraft.value.executionMode = result.executionMode;
-    if (result.provider)
-        workflowDraft.value.provider = result.provider;
+    if (actionCompletionType(outcomeAction) === "link") {
+        workflowDraft.value.executionMode = outcomeAction.executionMode || "DIRECT_LINK";
+        workflowDraft.value.provider = null;
+        workflowDraft.value.destination = clone(outcomeAction.destination);
+    }
+    else {
+        if (result.executionMode)
+            workflowDraft.value.executionMode = result.executionMode;
+        if (result.provider)
+            workflowDraft.value.provider = result.provider;
+    }
     selectedStepIndex.value = 0;
     markDirty();
     workflowSaveMessage.value = `${formatLabel(result.intent)} workflow generated from the owner goal. Review suggested steps and provenance before saving.`;
@@ -1825,7 +1967,7 @@ async function saveWorkflow() {
             headers: { "content-type": "application/json", ...props.ownerHeaders() },
             body: JSON.stringify({
                 ...workflowDraft.value,
-                ...(props.businessContext?.businessId ? { businessId: props.businessContext.businessId, workflowContextBusinessId: props.businessContext.businessId } : {}),
+                ...(currentBusinessScopeId.value ? { businessId: currentBusinessScopeId.value, workflowContextBusinessId: currentBusinessScopeId.value } : {}),
                 ...(props.businessContext?.contextVersion !== undefined ? { workflowContextVersion: props.businessContext.contextVersion } : {}),
             }),
         });

@@ -64,8 +64,9 @@ export function actionIntent(action: Pick<ActionFlow, "key" | "name" | "descript
 
 export function actionCompletionType(action: Pick<ActionFlow, "executionMode" | "completion" | "destination" | "actionType">): ActionCompletionType {
   const executionMode = action.executionMode as ActionExecutionMode | undefined;
+  if (executionMode === "PROVIDER_FLOW") return "provider";
   if (executionMode === "DIRECT_LINK" || actionDestinationUrl(action)) return "link";
-  if (executionMode === "PROVIDER_FLOW" || action.completion.completionMode === "booking_connector" || action.completion.completionMode === "external_provider") return "provider";
+  if (action.completion.completionMode === "booking_connector" || action.completion.completionMode === "external_provider") return "provider";
   if (executionMode === "PHONE" || action.actionType === "call_business" || action.actionType === "call_emergency") return "phone";
   if (executionMode === "EMAIL") return "email";
   if (executionMode === "HANDOFF" || action.completion.completionMode === "human_follow_up") return "handoff";

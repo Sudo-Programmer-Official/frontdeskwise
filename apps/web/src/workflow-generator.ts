@@ -73,6 +73,20 @@ export type WorkflowGenerationContext = {
   availableProviders?: string[];
   knownBusinessKnowledge?: string[];
   completionGoal?: string;
+  completionType?: "link" | "provider" | "phone" | "email" | "handoff" | "webhook" | "collect_details";
+  completionUrl?: string;
+  completionLabel?: string;
+  selectedAction?: {
+    id?: string;
+    key?: string;
+    name?: string;
+    description?: string;
+    actionType?: string;
+    executionMode?: string;
+    completionType?: WorkflowGenerationContext["completionType"];
+    destination?: string | null;
+    provider?: string | null;
+  };
   businessContext?: WorkflowBusinessContext;
 };
 
@@ -407,6 +421,14 @@ function currentSoftwareIsRelevant(context: WorkflowGenerationContext): boolean 
     || /software|platform|integration|booking|client management/i.test(`${context.businessContext?.summary ?? ""} ${(context.businessContext?.services ?? []).map((item) => item.value).join(" ")} ${(context.businessContext?.products ?? []).map((item) => item.value).join(" ")}`);
 }
 
+function isSoftwareBusinessContext(context: WorkflowGenerationContext): boolean {
+  const businessText = `${context.businessContext?.businessName ?? ""} ${context.businessContext?.businessType ?? ""} ${context.businessContext?.summary ?? ""} ${context.selectedAction?.name ?? ""} ${context.selectedAction?.description ?? ""}`;
+  if (/salon|beauty|spa|barber/i.test(businessText)) return false;
+  return /huddlemate|software|saas|platform|application|app\b|ai\b|copilot|workspace|productivity|meeting|interview|sales call|trivia/i.test(
+    businessText,
+  );
+}
+
 function isVerifiedContextEntry(entry: { value: string; provenance?: WorkflowContextProvenance }): boolean {
   return !entry.provenance?.authority || entry.provenance.authority === "verified";
 }
@@ -455,6 +477,15 @@ function generatedFields(intent: WorkflowIntent, context: WorkflowGenerationCont
     ];
   }
   if (intent === "business_fit") {
+    if (isSoftwareBusinessContext(context)) {
+      return [
+        field("use_case", "Use case", "select", `What would you mainly use ${businessLabel(context)} for?`, true, ["Interview", "Sales call", "Meeting", "Trivia", "Something else"]),
+        field("help_needed", "What help do you need?", "select", "What would you like help with?", true, ["Getting started", "Understanding features", "Pricing", "Using my notes or documents", "Something else"]),
+        field("context_materials", "Resume, job description, or notes", "select", "Do you have a resume, job description, meeting notes, or other documents you want to use?", false, ["Yes", "No", "Not sure"]),
+        field("name", "Name", "text", "What’s your name?"),
+        field("email", "Email", "email", "What email address should we use?"),
+      ];
+    }
     const businessType = naturalBusinessType(context);
     return [
       field("business_type", "Business type", "select", `What kind of ${businessType} do you run?`, true, ["Small salon", "Salon", "Barbershop", "Spa", "Beauty studio", "Other"]),
@@ -655,19 +686,39 @@ function businessFitSteps(context: WorkflowGenerationContext, ownerGoal: string)
     && !ownerPrefersTryDemo
     && !primaryGoalPrefersTryDemo
     && (primaryGoalRequestsDemo || !tryDemoAction);
-  const selectedAction = useRequestDemo
+  const selectedAction = context.selectedAction ?? (useRequestDemo
     ? requestDemoAction
-    : tryDemoAction ?? business?.approvedActions?.find((action) => !/request.?demo/i.test(`${action.key} ${action.name}`) && actionLooksLikeDemo(action));
-  const selectedCta = business?.discoveredCtas?.find((cta) => {
+    : tryDemoAction ?? business?.approvedActions?.find((action) => !/request.?demo/i.test(`${action.key} ${action.name}`) && actionLooksLikeDemo(action)));
+  const selectedActionIsRequestDemo = context.selectedAction
+    ? /request.?demo/i.test(`${context.selectedAction.key ?? ""} ${context.selectedAction.name ?? ""} ${context.selectedAction.actionType ?? ""}`)
+    : useRequestDemo;
+  const conversionUsesRequestDemo = selectedActionIsRequestDemo;
+  const selectedCta = context.selectedAction
+    ? { label: context.completionLabel ?? context.selectedAction.name ?? "Continue", url: context.completionUrl }
+    : business?.discoveredCtas?.find((cta) => {
     const text = `${cta.label} ${cta.url ?? ""}`;
     return useRequestDemo ? /request.?demo/i.test(text) : /try|demo|trial|start/i.test(text);
   }) ?? business?.discoveredCtas?.find((cta) => Boolean(cta.url));
-  const selectedLabel = selectedAction?.name?.trim() || selectedCta?.label?.trim() || (useRequestDemo ? "Request a demo" : "Try the demo");
+  const selectedLabel = selectedAction?.name?.trim() || selectedCta?.label?.trim() || (conversionUsesRequestDemo ? "Request a demo" : "Try the demo");
   const selectedActionKnown = Boolean(selectedAction || selectedCta?.url);
   const capabilitiesKnown = hasCapabilityKnowledge(context);
   const pricingKnown = business?.pricing?.verified === true;
   const integrationsKnown = hasIntegrationKnowledge(context);
+  const softwareBusiness = isSoftwareBusinessContext(context);
   const steps: WorkflowStepDraft[] = [
+    ...(softwareBusiness
+      ? [
+        withGenerationReason(capture("use-case", "Use case", "use_case", `What would you mainly use ${businessName} for?`, ["Interview", "Sales call", "Meeting", "Trivia", "Something else"]), {
+          generationSource: "business_context", generationStatus: "suggested", generationReason: "Suggested from the active Business Brain and selected Action.",
+        }),
+        withGenerationReason(capture("help-needed", "What help do you need?", "help_needed", "What would you like help with?", ["Getting started", "Understanding features", "Pricing", "Using my notes or documents", "Something else"]), {
+          generationSource: "owner_goal", generationStatus: "suggested", generationReason: "Keeps qualification focused on the visitor’s requested outcome.",
+        }),
+        withGenerationReason(capture("context-materials", "Resume, job description, or notes", "context_materials", "Do you have a resume, job description, meeting notes, or other documents you want to use?", ["Yes", "No", "Not sure"]), {
+          generationSource: "business_context", generationStatus: "suggested", generationReason: "Checks whether the visitor has context the selected Action can use.",
+        }),
+      ]
+      : [
     withGenerationReason(
       capture("business-type", "Business type", "business_type", `What kind of ${businessType} do you run?`, isSalonOrBeautyContext(context) ? ["Salon", "Barbershop", "Spa", "Beauty studio", "Other"] : ["Professional service", "Retail or ecommerce", "Software or technology", "Other"]),
       { generationSource: "business_context", generationStatus: "suggested", generationReason: "Suggested from the business context so the journey can match the visitor to the right capabilities.", generationEvidence: business?.businessType ? [businessType] : undefined },
@@ -676,8 +727,9 @@ function businessFitSteps(context: WorkflowGenerationContext, ownerGoal: string)
       capture("main-goal", "Main goal", "main_goal", "What are you mainly trying to improve?", ["Online booking", "Client management", "Reminders", "Staff management", "Payments", "Reviews / loyalty", "More bookings"]),
       { generationSource: "owner_goal", generationStatus: "suggested", generationReason: "The owner wants visitors guided to a relevant next step, so this is the minimum useful qualification question." },
     ),
+      ]),
   ];
-  if (currentSoftwareIsRelevant(context)) {
+  if (!softwareBusiness && currentSoftwareIsRelevant(context)) {
     steps.push(withGenerationReason(
       capture("current-software", "Current software", "current_software", "Are you using any relevant software today?"),
       { generationSource: "business_context", generationStatus: "suggested", generationReason: "Suggested from the business context because current software can affect fit and integration questions.", generationEvidence: [businessType, "software compatibility is relevant"] },
@@ -730,7 +782,7 @@ function businessFitSteps(context: WorkflowGenerationContext, ownerGoal: string)
     generationStatus: "suggested",
     generationReason: "Saves the captured contact details before the conversion action is offered.",
   }));
-  if (useRequestDemo) {
+  if (conversionUsesRequestDemo) {
     steps.push(withGenerationReason({
       id: "request-demo",
       type: "redirect",
@@ -757,7 +809,7 @@ function businessFitSteps(context: WorkflowGenerationContext, ownerGoal: string)
       generationEvidence: selectedAction?.name ? [selectedAction.name] : undefined,
     }));
   }
-  if (hasRequestDemoAction && !useRequestDemo) {
+  if (hasRequestDemoAction && !conversionUsesRequestDemo) {
     steps.push(withGenerationReason({
       id: "request-demo",
       type: "redirect",
@@ -807,6 +859,7 @@ export function inferWorkflowIntent(description: string, context: WorkflowGenera
   // Keep an explicit business-fit goal ahead of generic support/service words
   // that may appear in the owner's fallback or handoff instructions.
   if (context.businessContext && /good fit|relevant capabilit|business type|try the demo|primary conversion|salon|beauty/i.test(ownerGoal)) return "business_fit";
+  if (context.businessContext && context.selectedAction && context.completionType === "link") return "business_fit";
   if (/support|service|issue|repair/.test(ownerGoal)) return "service";
 
   // A terse sales goal becomes business-fit only when the active Business
@@ -925,7 +978,9 @@ export function generateWorkflow(description: string, baseFields: WorkflowFieldD
     : intent === "enrollment"
       ? "Find the right swim lesson"
       : intent === "business_fit"
-        ? businessName ? `Help visitors find the right ${businessName} fit` : "Help visitors find the right fit"
+        ? context.completionType === "link" && businessName
+          ? `Help visitors get started with ${businessName}`
+          : businessName ? `Help visitors find the right ${businessName} fit` : "Help visitors find the right fit"
       : context.actionName ?? "Workflow";
   const missingInformation = [...new Set(steps.flatMap((step) => {
     const config: Record<string, unknown> = step.config ?? {};
@@ -947,6 +1002,9 @@ export function generateWorkflow(description: string, baseFields: WorkflowFieldD
   };
 }
 
-export function templateSteps(key: string): WorkflowStepDraft[] {
-  return generateWorkflow(key === "enrollment" ? "Help parents find the right swim lesson for their child" : key, [], { actionName: key }).steps;
+export function templateSteps(key: string, context: WorkflowGenerationContext = {}): WorkflowStepDraft[] {
+  const description = context.selectedAction?.description?.trim()
+    || (context.completionType === "link" ? "Help visitors understand the selected Action and guide them to its verified link." : null)
+    || (key === "enrollment" ? "Help parents find the right swim lesson for their child" : key);
+  return generateWorkflow(description, [], { ...context, actionName: context.selectedAction?.name ?? key }).steps;
 }

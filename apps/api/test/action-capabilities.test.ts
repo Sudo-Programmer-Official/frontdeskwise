@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { actionCapability, actionRelationships, actionsCompatible, findCompatibleAction } from "../src/action-capabilities.js";
+import { actionCapability, actionCompletionType, actionRelationships, actionsCompatible, findCompatibleAction } from "../src/action-capabilities.js";
 import { defaultActionFlows, type ActionFlow } from "../src/action-flows.js";
 import type { WebsiteActionCandidate } from "../src/website-actions.js";
 
@@ -64,6 +64,28 @@ test("capability projection separates execution requirements from recommended le
   assert.ok(!capability.requiredInputs.includes("email"));
   assert.ok(capability.recommendedInputs.includes("email"));
   assert.equal(capability.completionType, "collect_details");
+});
+
+test("provider classification requires an explicit provider flow binding", () => {
+  const linkAction = {
+    ...actions().find((action) => action.key === "request_demo")!,
+    executionMode: "DIRECT_LINK" as const,
+    provider: "app.huddlemate.ai",
+    destination: { url: "https://app.huddlemate.ai/signup", label: "Try HuddleMate Free" },
+    completion: { ...actions().find((action) => action.key === "request_demo")!.completion, linkUrl: "https://app.huddlemate.ai/signup", completionMode: "external_provider" as const },
+  };
+  assert.equal(actionCompletionType(linkAction), "link");
+  assert.equal(actionCapability(linkAction).provider, null);
+
+  const providerAction = {
+    ...linkAction,
+    executionMode: "PROVIDER_FLOW" as const,
+    destination: { url: "https://calendly.com/example/demo", label: "Book time" },
+    completion: { ...linkAction.completion, linkUrl: "https://calendly.com/example/demo" },
+    provider: "calendly",
+  };
+  assert.equal(actionCompletionType(providerAction), "provider");
+  assert.equal(actionCapability(providerAction).provider, "calendly");
 });
 
 test("Action relationships count workflow references without changing persisted records", () => {

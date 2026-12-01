@@ -92,7 +92,7 @@ import { renderDeterministicPricingAnswer } from "./pricing-answer.js";
 import { renderWorkflowCapturedContext } from "./workflow-context-copy.js";
 import { nextTenantPublicationVersion, tenantPublicationHash, workflowConfigHash } from "./tenant-publication.js";
 import { findDuplicateWorkflowName, workflowNameForAction } from "./workflow-names.js";
-import { findCompatibleAction, projectActionCapability } from "./action-capabilities.js";
+import { actionCompletionType, findCompatibleAction, projectActionCapability } from "./action-capabilities.js";
 import { actionsReviewComplete } from "./action-review.js";
 import { jackrabbitProviderForToken, type JackrabbitProvider } from "./jackrabbit-provider.js";
 import {
@@ -6241,6 +6241,15 @@ function normalizedAction(input: unknown, existing?: ActionFlow): ActionFlow {
     notifyTargets: Array.isArray(sourceCompletion.notifyTargets) ? sourceCompletion.notifyTargets.filter((item): item is "owner" | "business_team" | "assigned_staff" => item === "owner" || item === "business_team" || item === "assigned_staff") : base.completion.notifyTargets,
     ...(connector ? { connector } : {}),
   };
+  const requestedExecutionMode = ["DIRECT_LINK", "FORM_FLOW", "PROVIDER_FLOW", "PHONE", "EMAIL", "HANDOFF", "API_ACTION"].includes(String(body.executionMode))
+    ? String(body.executionMode) as ActionExecutionMode
+    : (base.executionMode ?? (destination?.url || completion.linkUrl ? "DIRECT_LINK" : completion.connector ? "API_ACTION" : completion.completionMode === "external_provider" || completion.completionMode === "booking_connector" ? "PROVIDER_FLOW" : "FORM_FLOW"));
+  const requestedProvider = optionalString(body.provider, 160) ?? base.provider ?? null;
+  const explicitProviderFlow = requestedExecutionMode === "PROVIDER_FLOW" && Boolean(requestedProvider);
+  const isDirectLink = !explicitProviderFlow && (requestedExecutionMode === "DIRECT_LINK" || Boolean(destination?.url || completion.linkUrl));
+  const normalizedCompletion = isDirectLink && (completion.completionMode === "external_provider" || completion.completionMode === "booking_connector")
+    ? { ...completion, completionMode: "native_form" as const }
+    : completion;
   return {
     id: existing?.id ?? base.id,
     key: (optionalString(body.key, 80) ?? base.key).replace(/[^a-zA-Z0-9_-]/g, "_"),
@@ -6257,18 +6266,16 @@ function normalizedAction(input: unknown, existing?: ActionFlow): ActionFlow {
       : base.captureMode,
     fields,
     ...(steps.length ? { steps } : {}),
-    completion,
+    completion: normalizedCompletion,
     mode: "transactional",
-    executionMode: ["DIRECT_LINK", "FORM_FLOW", "PROVIDER_FLOW", "PHONE", "EMAIL", "HANDOFF", "API_ACTION"].includes(String(body.executionMode))
-      ? String(body.executionMode) as ActionExecutionMode
-      : (base.executionMode ?? (destination?.url || completion.linkUrl ? "DIRECT_LINK" : completion.connector ? "API_ACTION" : completion.completionMode === "external_provider" || completion.completionMode === "booking_connector" ? "PROVIDER_FLOW" : "FORM_FLOW")),
+    executionMode: isDirectLink ? "DIRECT_LINK" : requestedExecutionMode,
     attachmentPolicy: ["always", "sales_intent", "high_intent_only", "explicit_request_only", "never_auto"].includes(String(body.attachmentPolicy))
       ? String(body.attachmentPolicy) as ActionAttachmentPolicy
       : (base.attachmentPolicy ?? (actionType === "call_emergency" || ["request_demo", "contact_team"].includes(String(body.key ?? base.key)) ? "explicit_request_only" : "sales_intent")),
     trackingKey: optionalString(body.trackingKey, 120) ?? base.trackingKey ?? (optionalString(body.key, 80) ?? base.key),
     destination,
-    provider: optionalString(body.provider, 160)
-      ?? (base.provider ?? (actionType === "enroll" && (optionalString(body.key, 80) ?? base.key) === "enroll_child" ? "jackrabbit" : null)),
+    provider: isDirectLink ? null : requestedProvider
+      ?? (actionType === "enroll" && (optionalString(body.key, 80) ?? base.key) === "enroll_child" ? "jackrabbit" : null),
     priority: Number.isFinite(Number(body.priority ?? base.priority)) ? Math.max(0, Math.min(10_000, Number(body.priority ?? base.priority))) : (base.priority ?? 500),
     requiredFields,
     optionalFields,
@@ -21050,7 +21057,7 @@ async function workflowIsolationForAction(
       app.log.warn({ businessId: business.id }, "Workflow isolation lookup deferred until the action schema is available");
     }
   }
-  return validateWorkflowTenantIsolation(action, {
+  const result = validateWorkflowTenantIsolation(action, {
     businessId: business.id,
     businessName: business.name,
     businessAliases: [business.websiteUrl],
@@ -21068,6 +21075,21 @@ async function workflowIsolationForAction(
     currentContextVersion: business.businessContextSnapshot?.version ?? null,
     allowStaleContextVersion: options.allowStaleContextVersion === true,
   });
+  if (!result.ok) {
+    app.log.error({
+      event: "workflow_generation_integrity_mismatch",
+      businessId: business.id,
+      organizationId,
+      actionId: action.id,
+      actionBusinessId: action.businessId ?? null,
+      requestedBusinessId,
+      requestedContextBusinessId,
+      requestedOrganizationId,
+      code: result.code,
+      identifier: result.identifier,
+    }, "Workflow generation rejected for cross-business or stale tenant context");
+  }
+  return result;
 }
 
 type OwnerWorkflowRecord = ActionFlow & {
@@ -21396,6 +21418,17 @@ app.post("/api/v1/demo/:slug/workflows", async (request, reply) => {
   const actionIndex = business.actions.findIndex((item) => item.id === actionId);
   if (actionIndex < 0) throw httpError(404, "Action not found");
   const previousAction = business.actions[actionIndex];
+  if (previousAction.businessId && previousAction.businessId !== business.id) {
+    app.log.error({
+      event: "workflow_generation_integrity_mismatch",
+      businessId: business.id,
+      actionId,
+      actionBusinessId: previousAction.businessId,
+      code: "business_mismatch",
+      identifier: previousAction.businessId,
+    }, "Workflow generation action is owned by another business");
+    throw httpError(409, "Workflow rejected: the selected Action belongs to a different business.");
+  }
   const previousWorkflow = previousAction.completion.workflow;
   const previousHasSteps = (previousAction.steps?.length ?? 0) > 0;
   const previousVerification = previousHasSteps ? verifyWorkflowDefinition(previousAction) : null;
@@ -21436,8 +21469,17 @@ app.post("/api/v1/demo/:slug/workflows", async (request, reply) => {
   if (!workflowName) throw httpError(400, "workflowName is required");
   const actionInput = {
     ...body,
+    // The selected database Action is the only authority for identity and
+    // completion semantics. The client supplies generated steps and workflow
+    // goal text, but cannot replace the Action with stale tenant metadata.
+    key: previousAction.key,
+    name: previousAction.name,
+    actionType: previousAction.actionType,
+    executionMode: previousAction.executionMode,
+    provider: previousAction.provider,
+    destination: previousAction.destination,
     completion: {
-      ...workflowSourceCompletion,
+      ...previousAction.completion,
       workflow: {
         ...workflowSource,
         name: workflowName,
@@ -21466,6 +21508,22 @@ app.post("/api/v1/demo/:slug/workflows", async (request, reply) => {
   action.reviewReason = "owner_override";
   const organizationId = business.organizationId ?? await getBusinessOrganizationId(business);
   if (organizationId) action.organizationId = organizationId;
+  const workflowTelemetry = asRecord(body.workflowTelemetry);
+  const brainVersionValue = workflowTelemetry.businessBrainVersion ?? body.workflowContextVersion ?? body.workflowContextSummaryVersion;
+  const brainVersion = brainVersionValue === null || brainVersionValue === undefined || brainVersionValue === "" ? null : Number(brainVersionValue);
+  const workflowGenerationTelemetry = {
+    event: "workflow_generation",
+    organizationId,
+    businessId: business.id,
+    actionId: action.id,
+    actionCompletionType: actionCompletionType(previousAction),
+    businessBrainVersion: Number.isFinite(brainVersion) ? brainVersion : null,
+    templateSelected: optionalString(workflowTelemetry.templateSelected, 120),
+    templateSource: optionalString(workflowTelemetry.templateSource, 120),
+    priorModalBusinessId: optionalString(workflowTelemetry.priorModalBusinessId, 120),
+    crossBusinessMismatchDetected: workflowTelemetry.crossBusinessMismatchDetected === true,
+  };
+  app.log.info({ ...workflowGenerationTelemetry, phase: "request" }, "Workflow generation telemetry");
   if (!action.steps?.length) throw httpError(400, "Generated workflow must include at least one step");
 
   // The request can come from a tab holding an older same-business Business
@@ -21530,6 +21588,11 @@ app.post("/api/v1/demo/:slug/workflows", async (request, reply) => {
     }, "Generated workflow read-after-write failed validation");
     throw httpError(500, "Workflow setup could not be completed. Please try again.");
   }
+  app.log.info({
+    ...workflowGenerationTelemetry,
+    phase: "completed",
+    generatedWorkflowId: committedWorkflow.id,
+  }, "Workflow generation completed");
   return reply.code(201).send({ action: committedWorkflow, workflow: await ownerWorkflowRecord(committedBusiness, committedWorkflow), created: true, idempotent: false });
 });
 

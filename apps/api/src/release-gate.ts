@@ -39,6 +39,7 @@ const components: GateComponent[] = [
   { key: "retrieval_certification", dimension: "certifications", command: ["npm", "run", "retrieval:certify", "--prefix", "apps/api"] },
   { key: "factual_generation_certification", dimension: "certifications", command: ["npm", "run", "factual-generation:certify", "--prefix", "apps/api"] },
   { key: "action_routing_certification", dimension: "certifications", command: ["npm", "run", "action-routing:certify", "--prefix", "apps/api"] },
+  { key: "workflow_generation_certification", dimension: "certifications", command: ["npm", "run", "workflow-generation:certify", "--prefix", "apps/api"] },
   { key: "reference_certification", dimension: "certifications", command: ["npm", "run", "reference:certify", "--prefix", "apps/api"] },
   { key: "certification_pyramid", dimension: "certifications", command: ["npm", "run", "certification:pyramid", "--prefix", "apps/api"] },
   { key: "freshness_certification", dimension: "certifications", command: ["npm", "run", "freshness:certify", "--prefix", "apps/api"] },

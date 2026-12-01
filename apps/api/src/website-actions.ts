@@ -59,10 +59,6 @@ function stripMarkup(value: string): string {
   return value.replace(/<[^>]+>/g, " ").replace(/&nbsp;/gi, " ").replace(/&amp;/gi, "&").replace(/&#39;/g, "'").replace(/&quot;/gi, '"').replace(/\s+/g, " ").trim();
 }
 
-function sameSite(candidate: URL, root: URL): boolean {
-  return candidate.protocol === root.protocol && candidate.hostname.replace(/^www\./i, "") === root.hostname.replace(/^www\./i, "");
-}
-
 function destinationFor(raw: string, sourceUrl: string): { url: string; provider: string | null } | null {
   try {
     const source = new URL(sourceUrl);
@@ -76,7 +72,10 @@ function destinationFor(raw: string, sourceUrl: string): { url: string; provider
     }
     destination.hash = "";
     for (const key of [...destination.searchParams.keys()]) if (/^(utm_|fbclid$|gclid$|mc_cid$|mc_eid$)/i.test(key)) destination.searchParams.delete(key);
-    return { url: destination.toString(), provider: destination.protocol === "tel:" || sameSite(destination, source) ? null : destination.hostname.replace(/^www\./i, "") };
+    // A URL destination is a link outcome. The hostname is evidence for the
+    // destination only; it is not an integration or provider capability.
+    // Provider-backed Actions require an explicit approved capability binding.
+    return { url: destination.toString(), provider: null };
   } catch {
     return null;
   }

@@ -190,6 +190,63 @@ test("missing demo context is surfaced instead of turning into a guessed URL", (
   assert.doesNotMatch(JSON.stringify(result), /https?:\/\//);
 });
 
+test("HuddleMate generation is isolated from the British Swim enrollment scaffold", () => {
+  const swim = generateWorkflow(davePrompt, [], {
+    organizationId: "org-1",
+    businessId: "british-swim",
+    actionId: "swim-action",
+    actionName: "Find the right swim lesson",
+    actionType: "enroll",
+    availableProviders: ["jackrabbit"],
+    businessContext: { businessId: "british-swim", businessName: "British Swim School", summary: "Swim lessons for children." },
+  });
+  assert.equal(swim.intent, "enrollment");
+  assert.equal(swim.steps.some((step) => step.config?.provider === "jackrabbit"), true);
+
+  const huddle = generateWorkflow(
+    "Help visitors understand whether HuddleMate fits their use case, answer verified questions about features, pricing, document/context support, and guide interested visitors to the verified HuddleMate signup page.",
+    [],
+    {
+      organizationId: "org-1",
+      businessId: "huddlemate",
+      actionId: "huddle-action",
+      actionName: "Try HuddleMate Free",
+      actionType: "request_demo",
+      completionType: "link",
+      completionUrl: "https://app.huddlemate.ai/signup",
+      selectedAction: {
+        id: "huddle-action",
+        key: "request_demo",
+        name: "Try HuddleMate Free",
+        actionType: "request_demo",
+        executionMode: "DIRECT_LINK",
+        completionType: "link",
+        destination: "https://app.huddlemate.ai/signup",
+        provider: null,
+      },
+      businessContext: {
+        businessId: "huddlemate",
+        businessName: "HuddleMate",
+        businessType: "software",
+        summary: "AI assistant for interviews, sales calls, meetings, and trivia using resumes, job descriptions, notes, and documents.",
+        pricing: { verified: true, summary: ["See verified pricing"] },
+        knowledgeSummary: [{ value: "Verified features and document support." }],
+      },
+    },
+  );
+  const serialized = JSON.stringify(huddle).toLowerCase();
+  assert.equal(huddle.name, "Help visitors get started with HuddleMate");
+  assert.equal(huddle.validation.ok, true, JSON.stringify(huddle.validation.issues));
+  assert.equal(huddle.steps.find((step) => step.type === "redirect")?.config?.destinationUrl, "https://app.huddlemate.ai/signup");
+  assert.equal(huddle.executionMode, undefined);
+  assert.equal(huddle.provider, undefined);
+  for (const forbidden of ["swim", "swimmer", "parent", "child age", "ability", "jackrabbit", "class availability", "waitlist", "swim location", "swim schedule"]) {
+    assert.equal(serialized.includes(forbidden), false, `HuddleMate draft leaked ${forbidden}`);
+  }
+  assert.match(serialized, /interview|sales call|meeting|trivia/);
+  assert.match(serialized, /resume|job description|notes|documents/);
+});
+
 test("workflow generation cache keys are tenant, workflow, action, and context scoped", () => {
   assert.equal(
     workflowGenerationCacheKey({

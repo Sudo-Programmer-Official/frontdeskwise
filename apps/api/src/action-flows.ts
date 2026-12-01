@@ -713,8 +713,11 @@ export function validActionDestinationUrl(value: string | null | undefined): boo
  * Jackrabbit, so an unrelated custom provider flow is never silently claimed
  * by this connector.
  */
-export function actionProviderForFlow(action: Pick<ActionFlow, "key" | "actionType" | "provider" | "steps">): string | null {
-  if (action.provider?.trim()) return action.provider.trim().toLowerCase();
+export function actionProviderForFlow(action: Pick<ActionFlow, "key" | "actionType" | "provider" | "steps" | "executionMode">): string | null {
+  // A destination URL is always a link outcome. Never promote a URL hostname
+  // (or stale provider metadata on a link Action) into an integration.
+  if (action.executionMode === "DIRECT_LINK") return null;
+  if (action.provider?.trim() && (action.executionMode === "PROVIDER_FLOW" || (action.key === "enroll_child" && action.actionType === "enroll"))) return action.provider.trim().toLowerCase();
   for (const step of action.steps ?? []) {
     const provider = step.config?.provider;
     if (typeof provider === "string" && provider.trim()) return provider.trim().toLowerCase();
