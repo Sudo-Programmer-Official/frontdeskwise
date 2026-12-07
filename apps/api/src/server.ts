@@ -323,6 +323,18 @@ await app.register(rawBody, { global: false, encoding: "utf8", runFirst: true })
 const port = Number(process.env.PORT ?? 8787);
 const host = process.env.HOST ?? "0.0.0.0";
 const pool = createPoolFromEnv();
+
+// All writers that mutate knowledge_chunks must take the same transaction
+// advisory lock. The lock is keyed by business rather than process, so it
+// also serializes writes across API instances sharing the database.
+async function lockBusinessKnowledgeWrites(client: PoolClient, businessId: string): Promise<void> {
+  await client.query("select pg_advisory_xact_lock(hashtextextended($1, 0))", [businessId]);
+}
+
+function isDatabaseDeadlock(error: unknown): boolean {
+  return (error as { code?: unknown })?.code === "40P01";
+}
+
 const requestTelemetry = new RequestTelemetryBuffer();
 const requestStartedAt = new WeakMap<FastifyRequest, number>();
 let requestTelemetryFlushInFlight = false;
@@ -3295,13 +3307,24 @@ async function replaceWebsiteSources(business: Business, pages: CrawledPage[]): 
     await syncWebsitePricingFacts(business);
     return;
   }
-  await pool.query(
-    `delete from knowledge_chunks
-     where business_id = $1
-       and source_id in (select id from business_sources where business_id = $1 and content_type = 'web_page')`,
-    [business.id],
-  );
-  await pool.query("delete from business_sources where business_id = $1 and content_type = 'web_page'", [business.id]);
+  const client = await pool.connect();
+  try {
+    await client.query("begin");
+    await lockBusinessKnowledgeWrites(client, business.id);
+    await client.query(
+      `delete from knowledge_chunks
+       where business_id = $1
+         and source_id in (select id from business_sources where business_id = $1 and content_type = 'web_page')`,
+      [business.id],
+    );
+    await client.query("delete from business_sources where business_id = $1 and content_type = 'web_page'", [business.id]);
+    await client.query("commit");
+  } catch (error) {
+    await client.query("rollback").catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
   await persistBusiness(business);
   await syncWebsitePricingFacts(business);
 }
@@ -3473,6 +3496,7 @@ async function processEmbeddingJob(business: Business, jobId: string): Promise<v
       const client = await pool.connect();
       try {
         await client.query("begin");
+        await lockBusinessKnowledgeWrites(client, business.id);
         for (let vectorIndex = 0; vectorIndex < batch.length; vectorIndex += 1) {
           await client.query(
             `update knowledge_chunks
@@ -3555,40 +3579,51 @@ async function processOrganizationDocument(documentId: string): Promise<void> {
     if (!chunks.length) throw new Error("No readable text was found in this document");
     const sourceId = randomUUID();
     const sourceHash = contentHash(extracted.text);
-    const sourceResult = await pool.query<{ id: string }>(
-      `insert into business_sources
-         (id, business_id, source_url, canonical_url, title, content_type, page_type, crawl_status, content_hash, last_crawled_at)
-       values ($1, $2, $3, $3, $4, $5, 'document', 'ready', $6, now())
-       on conflict (business_id, content_hash) do update set
-         source_url = excluded.source_url,
-         canonical_url = excluded.canonical_url,
-         title = excluded.title,
-         content_type = excluded.content_type,
-         page_type = excluded.page_type,
-         crawl_status = excluded.crawl_status,
-         last_crawled_at = excluded.last_crawled_at,
-         error_message = null
-       returning id`,
-      [sourceId, businessId, `document:${documentId}`, String(document.original_file_name), String(document.content_type), sourceHash],
-    );
-    const resolvedSourceId = sourceResult.rows[0].id;
-    for (const [index, chunk] of chunks.entries()) {
-      await pool.query(
-        `insert into knowledge_chunks (id, business_id, source_id, content, content_hash, metadata)
-         values ($1, $2, $3, $4, $5, $6)
+    const client = await pool.connect();
+    try {
+      await client.query("begin");
+      await lockBusinessKnowledgeWrites(client, businessId);
+      const sourceResult = await client.query<{ id: string }>(
+        `insert into business_sources
+           (id, business_id, source_url, canonical_url, title, content_type, page_type, crawl_status, content_hash, last_crawled_at)
+         values ($1, $2, $3, $3, $4, $5, 'document', 'ready', $6, now())
          on conflict (business_id, content_hash) do update set
-           source_id = excluded.source_id,
-           content = excluded.content,
-           metadata = excluded.metadata`,
-        [
-          randomUUID(),
-          businessId,
-          resolvedSourceId,
-          chunk,
-          contentHash(chunk),
-          JSON.stringify({ sourceType: "uploaded_document", documentId, fileName: document.original_file_name, parser: extracted.parser, chunkIndex: index, pageCount: extracted.pageCount }),
-        ],
+           source_url = excluded.source_url,
+           canonical_url = excluded.canonical_url,
+           title = excluded.title,
+           content_type = excluded.content_type,
+           page_type = excluded.page_type,
+           crawl_status = excluded.crawl_status,
+           last_crawled_at = excluded.last_crawled_at,
+           error_message = null
+         returning id`,
+        [sourceId, businessId, `document:${documentId}`, String(document.original_file_name), String(document.content_type), sourceHash],
       );
+      const resolvedSourceId = sourceResult.rows[0].id;
+      for (const [index, chunk] of chunks.entries()) {
+        await client.query(
+          `insert into knowledge_chunks (id, business_id, source_id, content, content_hash, metadata)
+           values ($1, $2, $3, $4, $5, $6)
+           on conflict (business_id, content_hash) do update set
+             source_id = excluded.source_id,
+             content = excluded.content,
+             metadata = excluded.metadata`,
+          [
+            randomUUID(),
+            businessId,
+            resolvedSourceId,
+            chunk,
+            contentHash(chunk),
+            JSON.stringify({ sourceType: "uploaded_document", documentId, fileName: document.original_file_name, parser: extracted.parser, chunkIndex: index, pageCount: extracted.pageCount }),
+          ],
+        );
+      }
+      await client.query("commit");
+    } catch (error) {
+      await client.query("rollback").catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
     }
     await pool.query(
       `update organization_documents
@@ -3642,10 +3677,25 @@ async function recoverOrganizationDocumentProcessing(): Promise<void> {
 }
 
 async function persistBusiness(business: Business, organizationIdOverride?: string): Promise<void> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      await persistBusinessOnce(business, organizationIdOverride);
+      return;
+    } catch (error) {
+      if (!isDatabaseDeadlock(error) || attempt === 2) throw error;
+      const delayMs = 50 * (attempt + 1);
+      app.log.warn({ businessId: business.id, attempt: attempt + 1, delayMs }, "Retrying business persistence after a database deadlock");
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+}
+
+async function persistBusinessOnce(business: Business, organizationIdOverride?: string): Promise<void> {
   if (!pool) return;
   const client = await pool.connect();
   try {
     await client.query("begin");
+    await lockBusinessKnowledgeWrites(client, business.id);
     const isInternalDemo = business.isInternalDemo === true;
     let organizationId = organizationIdOverride;
     if (organizationId) {
@@ -5230,6 +5280,7 @@ async function replaceBusinessQnaIndex(business: Business, qna: BusinessQna): Pr
     const client = await pool.connect();
     try {
       await client.query("begin");
+      await lockBusinessKnowledgeWrites(client, business.id);
       await client.query("delete from knowledge_chunks where business_id = $1 and source_id = $2", [business.id, sourceId]);
       await client.query("delete from business_sources where business_id = $1 and id = $2", [business.id, sourceId]);
       await client.query(
@@ -5315,6 +5366,7 @@ async function replaceKnowledgeAnswerIndex(business: Business, gap: KnowledgeGap
       const client = await pool.connect();
       try {
         await client.query("begin");
+        await lockBusinessKnowledgeWrites(client, business.id);
         await client.query("delete from knowledge_chunks where business_id = $1 and source_id = $2", [business.id, sourceId]);
         await client.query("delete from business_sources where business_id = $1 and id = $2", [business.id, sourceId]);
         await client.query(
@@ -18582,8 +18634,19 @@ app.delete("/api/v1/demo/:slug/knowledge/sources/:sourceId", async (request) => 
   const [source] = business.sources.splice(sourceIndex, 1);
   business.chunks = business.chunks.filter((chunk) => chunk.sourceId !== sourceId);
   if (pool) {
-    await pool.query("delete from knowledge_chunks where business_id = $1 and source_id = $2", [business.id, sourceId]);
-    await pool.query("delete from business_sources where business_id = $1 and id = $2", [business.id, sourceId]);
+    const client = await pool.connect();
+    try {
+      await client.query("begin");
+      await lockBusinessKnowledgeWrites(client, business.id);
+      await client.query("delete from knowledge_chunks where business_id = $1 and source_id = $2", [business.id, sourceId]);
+      await client.query("delete from business_sources where business_id = $1 and id = $2", [business.id, sourceId]);
+      await client.query("commit");
+    } catch (error) {
+      await client.query("rollback").catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
   }
   await syncWebsitePricingFacts(business);
   return { ok: true, sourceId: source.id };

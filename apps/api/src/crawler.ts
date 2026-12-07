@@ -418,6 +418,11 @@ function routeLooksLikeNotFound(title: string, text: string): boolean {
 }
 
 function crawlExclusionReason(candidate: URL): string | null {
+  // Email links are occasionally emitted as absolute-looking URLs such as
+  // `https://support@example.com/`. URL() parses the address successfully,
+  // but crawling it is never useful and can turn a contact address into a
+  // fetch failure on an otherwise healthy site.
+  if (candidate.username || candidate.password || candidate.protocol === "mailto:") return "contact_link";
   const path = candidate.pathname.toLowerCase();
   if (/(^|\/)(login|logout|signin|sign-in|account|admin)(\/|$)/.test(path)) return "excluded_route";
   const authQuery = [...candidate.searchParams.entries()].some(([key, value]) =>
@@ -743,6 +748,7 @@ function isFailedCrawlReason(reason: string): boolean {
 function isIntentionalSkipReason(reason: string): boolean {
   return reason === "duplicate_canonical"
     || reason === "duplicate_content"
+    || reason === "contact_link"
     || reason === "excluded_route"
     || reason === "low_value_page_type"
     || reason === "dynamic_listing";
