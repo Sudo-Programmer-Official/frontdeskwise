@@ -70,6 +70,12 @@ test("complex or low-confidence knowledge answers escalate to semantic verificat
     confidenceScore: 0.72,
     hasReliableEvidence: true,
   }), true);
+  assert.equal(shouldRunSemanticVerifier({
+    question: "What does this product do?",
+    confidenceScore: 0.95,
+    hasReliableEvidence: true,
+    generatedAnswer: true,
+  }), true);
 });
 
 test("semantic verification is recorded as the third validation tier", () => {

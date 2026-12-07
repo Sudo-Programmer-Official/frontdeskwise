@@ -10122,6 +10122,7 @@ async function answerQuestion(
           question,
           confidenceScore,
           hasReliableEvidence: materiallyRelevant,
+          generatedAnswer: true,
           highRisk: /\b(?:enterprise|sell|selling|payment|credit card|security|privacy|cancellation|refund)\b/i.test(question),
         }) && (await evaluateServerFeatureFlag(FEATURE_FLAG_RESPONSE_VALIDATION_SEMANTIC_VERIFIER, {
           organizationId: business.organizationId,
@@ -10200,6 +10201,29 @@ async function answerQuestion(
       pageType: source.pageType,
     } : null;
   }).filter((citation): citation is NonNullable<typeof citation> => Boolean(citation)).filter((citation, index, list) => list.findIndex((item) => item.sourceId === citation.sourceId) === index);
+
+  // A semantic rejection means the model added claims that were not present in
+  // the retrieved evidence. Fall back to an extractive answer from those
+  // source sentences instead of exposing a generic error or retrying the same
+  // unsupported synthesis.
+  if (groundingCheckStatus === "rejected" && materiallyRelevant && match) {
+    return {
+      answer: answerWithGettingStartedCta(
+        extractiveAnswer(business, retrieval.matches.slice(0, 4), intent, business.agentConfig.tone),
+        intent,
+        options.workflow ? null : customerPrimaryCta(business, primaryCtaForQuestion(business, question, intent)),
+      ),
+      grounded: true,
+      citations,
+      knowledgeGap: null,
+      confidenceScore,
+      confidenceBand,
+      retrieval: { ...enrichedRetrieval, finalDecision: "extractive_fallback_after_grounding_rejection" },
+      modelUsage,
+      primaryCta: options.workflow ? undefined : customerPrimaryCta(business, primaryCtaForQuestion(business, question, intent)) ?? undefined,
+      performance: { ...performanceTiming, backendTotalMs: performance.now() - answerStartedAt },
+    };
+  }
 
   if (modelGenerationFailed && materiallyRelevant && match) {
     return {
@@ -10661,10 +10685,25 @@ function directLinkCustomerMessage(business: Business, action: ActionFlow): stri
     "Here's the verified link.",
     "Here’s the verified link.",
   ]);
-  if (configured && !genericMessages.has(configured)) return canonicalizeCustomerCopy(business, configured);
   const label = action.completion.linkLabel ?? action.name;
+  if (actionUsesSelfServeLanguage(action)) {
+    return `Absolutely — ${lowercaseInitial(label)} here.`;
+  }
+  if (configured && !genericMessages.has(configured)) return canonicalizeCustomerCopy(business, configured);
   if (/\bdemo\b/i.test(`${action.name} ${label}`)) return `Absolutely — you can try ${assistantBrandName(business)} here.`;
   return `Absolutely — ${label.toLowerCase()} is ready here.`;
+}
+
+function lowercaseInitial(value: string): string {
+  const trimmed = value.trim();
+  return trimmed ? `${trimmed.charAt(0).toLowerCase()}${trimmed.slice(1)}` : trimmed;
+}
+
+function actionUsesSelfServeLanguage(action: Pick<ActionFlow, "key" | "name" | "actionType" | "completion">): boolean {
+  const value = `${action.key} ${action.name} ${action.actionType} ${action.completion.linkLabel ?? ""}`;
+  const selfServe = /\b(?:try|start|get\s+started|sign\s*up|signup|free|trial|use\s+now|explore)\b/i.test(value);
+  const guided = /\b(?:request|book|schedule|guided|team|live|walk\s+me\s+through|talk\s+to)\b/i.test(value);
+  return selfServe && !guided;
 }
 
 const actionKnowledgeIntents = new Set<RetrievalIntent>(["services", "hours", "contact", "location", "pricing", "permissions", "privacy", "support", "policy", "reminders", "calendar", "voice", "teams"]);
@@ -10796,6 +10835,10 @@ function workflowResumePrompt(
     const pricingInterruption = classifyQuestionIntent(question) === "pricing";
     if (state.conversionAvailable === true && !asksHowToProceed(question) && !pricingInterruption) return "";
     const brand = assistantBrandName(business);
+    if (actionUsesSelfServeLanguage(action)) {
+      const label = action.completion.linkLabel ?? action.name;
+      return `Based on what you’ve told me — ${context} — ${brand} may be a good fit. Would you like to ${lowercaseInitial(label)}?`;
+    }
     return `Based on what you’ve told me — ${context} — ${brand} may be a good fit. Would you like to see the demo?`;
   }
   return step ? workflowPrompt(action, state, step, business) : "The workflow is ready to continue.";
@@ -11837,7 +11880,12 @@ async function continueWorkflowActionConversation(
     ? extractWorkflowValues(action, question)
     : {};
   const providerQuestionContext = workflowProviderQuestionContext(action, state, question, candidateWorkflowValues, currentStepBeforeConversion);
-  const multiIntentWorkflowAnswer = Boolean(providerQuestionContext);
+  // A visitor can answer the pending field and ask a direct knowledge
+  // question in the same turn (for example, "I have an interview tomorrow.
+  // Can this help me?"). Preserve the captured workflow value, but route the
+  // customer question through verified knowledge before asking the next step.
+  const multiIntentWorkflowAnswer = Boolean(providerQuestionContext)
+    || pendingResolver?.status === "MATCHED";
   const preserveWorkflowState = initialOrchestration.route === "INTERRUPTION" && !multiIntentWorkflowAnswer
     || initialOrchestration.route === "EXPLICIT_ACTION"
     || initialOrchestration.route === "HUMAN_HANDOFF";

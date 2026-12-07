@@ -182,8 +182,9 @@ export function validateCustomerResponse(input: ResponseValidationInput): Respon
 }
 
 /**
- * Decide whether a semantic verifier is worth its network round trip. Simple,
- * high-confidence grounded answers stay on deterministic validation only.
+ * Decide whether a semantic verifier is required. Model-generated knowledge
+ * answers always pass through the evidence checker; deterministic answers can
+ * still use the cheaper synchronous validation tier.
  */
 export function shouldRunSemanticVerifier(input: {
   question: string;
@@ -191,11 +192,13 @@ export function shouldRunSemanticVerifier(input: {
   hasReliableEvidence: boolean;
   conflictCount?: number;
   highRisk?: boolean;
+  generatedAnswer?: boolean;
 }): boolean {
   const question = input.question.trim();
   const complex = question.split(/\?|\band\b|\balso\b|\bcompare\b|\bversus\b|\bwhich\b/gi).filter((part) => part.trim()).length >= 3
     || question.length > 220;
-  return input.highRisk === true
+  return input.generatedAnswer === true
+    || input.highRisk === true
     || input.conflictCount !== undefined && input.conflictCount > 0
     || input.confidenceScore < 0.78
     || !input.hasReliableEvidence

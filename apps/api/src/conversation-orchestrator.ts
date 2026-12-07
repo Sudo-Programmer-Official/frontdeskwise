@@ -43,7 +43,16 @@ const interruptionIntents = new Set<RetrievalIntent>([
 ]);
 
 function questionLike(message: string): boolean {
-  return /^(?:how|what(?:'s|s)?|when|where|why|who|is|are|can|could|does|do|tell me|explain)\b/i.test(message.trim());
+  const value = message.trim();
+  const openQuestion = /^(?:how|what(?:'s|s)?|when|where|why|who|tell me|explain)\b/i.test(value);
+  const auxiliaryQuestion = /^(?:is|are|can|could|does|do)\b/i.test(value)
+    && (/\?\s*$/.test(value) || /^(?:is|are|can|could|does|do)\s+(?:you|we|they|this|that|it|there|the|a|an|my|your|our|any)\b/i.test(value));
+  return openQuestion
+    || auxiliaryQuestion
+    // A workflow answer can begin with a word such as "Can" (for example,
+    // "Can swim with help"). Treat a question embedded after an answer as
+    // knowledge only when it has actual interrogative syntax.
+    || /\b(?:how|what(?:'s|s)?|when|where|why|who|is|are|can|could|does|do|tell me|explain)\b[^.!?]{0,140}\?\s*$/i.test(value);
 }
 
 /**
@@ -166,6 +175,12 @@ export function decideConversationRoute(input: ConversationOrchestrationInput): 
     ? { stepId: currentStepId, resolution: null }
     : pendingWorkflowResolution(input.activeAction, input.actionState, message);
   const workflowMeta = { pendingStepId: pending.stepId, resolver: pending.resolution };
+  const questionLikeTurn = questionLike(message);
+  const questionShapedPendingValue = /^(?:how|what(?:'s|s)?|when|where|why|who|is|are|can|could|does|do|tell me|explain)\b/i.test(message);
+  const pendingKnowledgeQuestion = active
+    && pending.resolution?.status === "MATCHED"
+    && questionLikeTurn
+    && (interruptionIntents.has(conversationalIntent) || request.mode === "informational");
 
   // A waiting notification is not a reply lock. Only an active staff-owned
   // conversation prevents customer-facing AI routing.
@@ -280,14 +295,14 @@ export function decideConversationRoute(input: ConversationOrchestrationInput): 
   // A pending field owns a valid or ambiguous answer, even when the sentence
   // starts with a question word such as "Can". The general router must not
   // turn either case into retrieval or support fallback.
-  if (active && pending.resolution?.status === "MATCHED") {
+  if (active && pending.resolution?.status === "MATCHED" && !pendingKnowledgeQuestion) {
     return {
       route: "WORKFLOW_CONTINUATION",
       conversationalIntent,
       actionIntent: request.actionIntent,
       requestMode: request.mode,
       confidence: pending.resolution.confidence,
-      reason: questionLike(message) ? "pending_workflow_value_matched" : "active_workflow_has_priority",
+      reason: questionShapedPendingValue ? "pending_workflow_value_matched" : "active_workflow_has_priority",
       preserveWorkflowState: true,
       activeWorkflowId,
       currentStepId,

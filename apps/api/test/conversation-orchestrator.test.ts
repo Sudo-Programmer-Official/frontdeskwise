@@ -94,6 +94,28 @@ test("side questions interrupt without losing the active workflow cursor", () =>
   assert.equal(decision.nextBestAction, "ASK_FIELD");
 });
 
+test("a workflow answer combined with a direct product question routes through knowledge first", () => {
+  const softwareAction: ActionFlow = {
+    ...action,
+    id: "huddlemate-fit",
+    key: "business_fit",
+    actionType: "contact_team",
+    name: "Understand HuddleMate fit",
+    fields: [{ id: "use_case", key: "use_case", label: "Use case", type: "select", required: true, question: "What would you mainly use HuddleMate for?", options: ["Interview", "Sales call", "Meeting", "Trivia", "Something else"] }],
+    steps: [{ id: "use-case", type: "capture", fieldKey: "use_case", question: "What would you mainly use HuddleMate for?" }],
+  };
+  const decision = decideConversationRoute({
+    message: "I have a software engineering interview tomorrow. Can this help me?",
+    activeAction: softwareAction,
+    actionState: createActionState(softwareAction),
+  });
+
+  assert.equal(decision.route, "INTERRUPTION");
+  assert.equal(decision.interruptionIntent, "services");
+  assert.equal(decision.resolver?.status, "MATCHED");
+  assert.equal(decision.pendingStepId, "use-case");
+});
+
 test("pending workflow resolution outranks question-shaped knowledge routing", () => {
   const abilityAction: ActionFlow = {
     ...action,

@@ -390,6 +390,13 @@ function actionLooksLikeDemo(action: { key?: string; name?: string; actionType?:
   return /demo|trial|tour|start/i.test(`${action.key ?? ""} ${action.name ?? ""} ${action.actionType ?? ""}`);
 }
 
+function actionLooksLikeSelfServe(action: { key?: string; name?: string; actionType?: string }): boolean {
+  const value = `${action.key ?? ""} ${action.name ?? ""} ${action.actionType ?? ""}`;
+  const selfServe = /\b(?:try|start|get\s+started|sign\s*up|signup|free|trial|use\s+now|explore)\b/i.test(value);
+  const guided = /\b(?:request|book|schedule|guided|team|live|walk\s+me\s+through|talk\s+to)\b/i.test(value);
+  return selfServe && !guided;
+}
+
 function contextHasBusinessEvidence(context: WorkflowGenerationContext): boolean {
   const business = context.businessContext;
   if (!business) return false;
@@ -679,8 +686,9 @@ function businessFitSteps(context: WorkflowGenerationContext, ownerGoal: string)
   const business = context.businessContext;
   const businessName = businessLabel(context);
   const businessType = naturalBusinessType(context);
-  const requestDemoAction = business?.approvedActions?.find((action) => action.actionType === "request_demo" || /request.?demo/i.test(`${action.key} ${action.name}`));
-  const tryDemoAction = business?.approvedActions?.find((action) => action.key === "try_demo" || /try.?demo|trial/i.test(`${action.key} ${action.name}`));
+  const requestDemoAction = business?.approvedActions?.find((action) => !actionLooksLikeSelfServe(action)
+    && (action.actionType === "request_demo" || /request.?demo/i.test(`${action.key} ${action.name}`)));
+  const tryDemoAction = business?.approvedActions?.find((action) => action.key === "try_demo" || actionLooksLikeSelfServe(action));
   const hasRequestDemoAction = Boolean(requestDemoAction || business?.discoveredCtas?.some((cta) => /request.?demo/i.test(cta.label)));
   const explicitRequestOnly = /request\s+(?:a\s+)?demo\s+only\s+when|only\s+when\s+(?:the\s+visitor\s+)?explicitly|explicitly\s+requested/i.test(ownerGoal);
   const ownerPrefersTryDemo = /try\s+(?:the\s+)?demo|sales intent|self.?serve|start a trial/i.test(ownerGoal);
@@ -696,7 +704,8 @@ function businessFitSteps(context: WorkflowGenerationContext, ownerGoal: string)
     ? requestDemoAction
     : tryDemoAction ?? business?.approvedActions?.find((action) => !/request.?demo/i.test(`${action.key} ${action.name}`) && actionLooksLikeDemo(action)));
   const selectedActionIsRequestDemo = context.selectedAction
-    ? /request.?demo/i.test(`${context.selectedAction.key ?? ""} ${context.selectedAction.name ?? ""} ${context.selectedAction.actionType ?? ""}`)
+    ? !actionLooksLikeSelfServe(context.selectedAction)
+      && /request.?demo/i.test(`${context.selectedAction.key ?? ""} ${context.selectedAction.name ?? ""} ${context.selectedAction.actionType ?? ""}`)
     : useRequestDemo;
   const conversionUsesRequestDemo = selectedActionIsRequestDemo;
   const selectedCta = context.selectedAction
@@ -735,6 +744,7 @@ function businessFitSteps(context: WorkflowGenerationContext, ownerGoal: string)
     ),
       ]),
   ];
+  const deferredSoftwareSupportSteps: WorkflowStepDraft[] = [];
   if (!softwareBusiness && currentSoftwareIsRelevant(context)) {
     steps.push(withGenerationReason(
       capture("current-software", "Current software", "current_software", "Are you using any relevant software today?"),
@@ -778,17 +788,17 @@ function businessFitSteps(context: WorkflowGenerationContext, ownerGoal: string)
         leadCaptureReason: "Only collect contact details when the visitor asks for team, enterprise, or account help.",
       },
     });
-    steps.push(withGenerationReason(conditionalContact(capture("contact-name", "Name", "name", "What’s your name?")), {
+    deferredSoftwareSupportSteps.push(withGenerationReason(conditionalContact(capture("contact-name", "Name", "name", "What’s your name?")), {
       generationSource: "industry_pattern",
       generationStatus: "suggested",
       generationReason: "Optional support-path capture; it does not block the self-serve signup action.",
     }));
-    steps.push(withGenerationReason(conditionalContact(capture("contact-email", "Email", "email", "What email address should we use?")), {
+    deferredSoftwareSupportSteps.push(withGenerationReason(conditionalContact(capture("contact-email", "Email", "email", "What email address should we use?")), {
       generationSource: "industry_pattern",
       generationStatus: "suggested",
       generationReason: "Optional support-path capture for team, enterprise, or account follow-up.",
     }));
-    steps.push(withGenerationReason({
+    deferredSoftwareSupportSteps.push(withGenerationReason({
       id: "save-lead",
       type: "create_lead",
       label: "Save lead",
@@ -838,7 +848,7 @@ function businessFitSteps(context: WorkflowGenerationContext, ownerGoal: string)
       id: "try-demo",
       type: "redirect",
       label: selectedLabel,
-      question: `Ready to see how ${businessName} can help?`,
+      question: `Ready to ${selectedLabel.charAt(0).toLowerCase()}${selectedLabel.slice(1)}?`,
       config: { ...interruptionConfig, buttonLabel: selectedLabel, destinationSource: "approved_action", normalConversionEndpoint: true, ...(selectedAction?.key ? { actionKey: selectedAction.key } : {}), ...(selectedCta?.url ? { destinationUrl: selectedCta.url } : {}), ...(!selectedActionKnown ? { reviewStatus: "needs_owner_confirmation", requiresVerifiedData: true, reviewReason: "Connect or approve the primary demo action before publishing." } : {}) },
     }, {
       generationSource: selectedActionKnown ? "approved_action" : "missing_information",
@@ -860,6 +870,10 @@ function businessFitSteps(context: WorkflowGenerationContext, ownerGoal: string)
       generationReason: explicitRequestOnly ? "The owner asked for a team demo only when the visitor explicitly requests it." : "Keeps the approved Request Demo action available for explicit requests without replacing the primary path.",
     }));
   }
+  // Self-serve software actions should not make support lead capture a
+  // prerequisite for signup. Keep those fields available for an explicit
+  // support, enterprise, or human-help path after the primary conversion.
+  if (softwareBusiness) steps.push(...deferredSoftwareSupportSteps);
   steps.push(withGenerationReason({
     id: "support-handoff",
     type: "handoff",

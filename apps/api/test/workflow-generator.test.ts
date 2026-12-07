@@ -240,6 +240,8 @@ test("HuddleMate generation is isolated from the British Swim enrollment scaffol
   assert.equal(huddle.name, "Help visitors get started with HuddleMate");
   assert.equal(huddle.validation.ok, true, JSON.stringify(huddle.validation.issues));
   assert.equal(huddle.steps.find((step) => step.type === "redirect")?.config?.destinationUrl, "https://app.huddlemate.ai/signup");
+  assert.equal(huddle.steps.find((step) => step.type === "redirect")?.question, "Ready to try HuddleMate Free?");
+  assert.equal(serialized.includes("ready to request a demo"), false);
   assert.equal(huddle.executionMode, undefined);
   assert.equal(huddle.provider, undefined);
   assert.equal(huddle.fields.find((field) => field.key === "name")?.required, false);

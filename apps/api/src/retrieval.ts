@@ -50,6 +50,7 @@ export function classifyQuestionIntent(question: string): RetrievalIntent {
     && /\b(plan|plans|tier|tiers|package|packages|core|growth|complete)\b/.test(value)) return "pricing";
   if (/\b(automate|automation|features?|capabilities|solutions?|products?)\b/.test(value)) return "services";
   if (/\b(help|can)\b.*\bplan(?:\s|$)|\b(help|can)\b.*\b(organize|priorit)\w*/.test(value)) return "services";
+  if (/\b(?:can|could)\s+(?:this|it|huddlemate|the\s+(?:product|app|tool))\s+help\b/.test(value)) return "services";
   if (/\b(team|teams|workspace|workspaces|collaborat|shared|multiple users|seats?)\b/.test(value)) return "teams";
   if (/\b(support|help desk|help|technical issue|can't sign in|cannot sign in|login problem)\b/.test(value)) return "support";
   if (/\b(terms|cookie|cancellation|cancel|refund|return|policy|policies|legal|agreement)\b/.test(value)) return "policy";
