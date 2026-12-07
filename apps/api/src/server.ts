@@ -84,7 +84,9 @@ import {
   providerFallbackStep,
   isAffirmativeProviderFallback,
   isSoftwareContextField,
+  canonicalSoftwareValue,
   knownSoftwareProvider,
+  softwareDisplayLabel,
 } from "./workflow-engine.js";
 import { recomputeWorkflowResume, type WorkflowResumePlan } from "./workflow-resume.js";
 import { planRecommendationMessage, planRecommendationPayload, recommendPlan, type PlanRecommendation } from "./workflow-plan.js";
@@ -10755,16 +10757,17 @@ function workflowProviderQuestionContext(
   candidateValues: Record<string, string>,
   pendingStep: ReturnType<typeof currentWorkflowStep>,
 ): { provider: string; fieldKey: string } | null {
-  const provider = knownSoftwareProvider(question);
-  if (!provider) return null;
+  const providerCanonical = canonicalSoftwareValue(question);
+  const provider = providerCanonical ? softwareDisplayLabel(providerCanonical) : knownSoftwareProvider(question);
+  if (!providerCanonical || !provider) return null;
   const pendingField = pendingStep?.fieldKey
     ? action.fields.find((candidate) => (candidate.key === pendingStep.fieldKey || candidate.id === pendingStep.fieldKey)
       && isSoftwareContextField(candidate)
-      && candidateValues[candidate.key] === provider)
+      && candidateValues[candidate.key] === providerCanonical)
     : undefined;
-  const field = pendingField ?? action.fields.find((candidate) => isSoftwareContextField(candidate) && candidateValues[candidate.key] === provider);
+  const field = pendingField ?? action.fields.find((candidate) => isSoftwareContextField(candidate) && candidateValues[candidate.key] === providerCanonical);
   if (!field) return null;
-  return { provider: state.values[field.key]?.trim() || provider, fieldKey: field.key };
+  return { provider: softwareDisplayLabel(state.values[field.key]?.trim() || providerCanonical), fieldKey: field.key };
 }
 
 async function workflowResumePlanForConversation(

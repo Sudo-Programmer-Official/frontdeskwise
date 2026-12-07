@@ -4,6 +4,7 @@ import {
   addWorkflowParticipant,
   applyWorkflowInput,
   applyWorkflowValues,
+  canonicalSoftwareValue,
   currentWorkflowStep,
   extractWorkflowValues,
   knownSoftwareProvider,
@@ -377,7 +378,11 @@ test("business-type memory keeps a specific barbershop when a later sentence say
 
 test("workflow software capture stores the product name instead of the whole sentence", () => {
   const field = { id: "current_software", key: "current_software", label: "Current software", type: "text", required: true, question: "Are you using any salon software today?" } as const;
-  assert.equal(normalizeWorkflowFieldValue(field, "We use Mindbody right now."), "Mindbody");
+  assert.equal(normalizeWorkflowFieldValue(field, "We use Mindbody right now."), "MINDBODY");
+  assert.equal(normalizeWorkflowFieldValue(field, "nope"), "NONE");
+  assert.equal(normalizeWorkflowFieldValue(field, "starting from scratch"), "NONE");
+  assert.equal(canonicalSoftwareValue("mind body"), "MINDBODY");
+  assert.equal(canonicalSoftwareValue("not using anything"), "NONE");
 
   const action: ActionFlow = {
     ...flow,
@@ -387,7 +392,11 @@ test("workflow software capture stores the product name instead of the whole sen
   const state = createActionState(action);
   const result = applyWorkflowInput(action, state, "We use Mindbody right now.");
   assert.equal(result.ok, true);
-  assert.equal(state.values.current_software, "Mindbody");
+  assert.equal(state.values.current_software, "MINDBODY");
+
+  const noSoftware = createActionState(action);
+  assert.equal(applyWorkflowInput(action, noSoftware, "nope").ok, true);
+  assert.equal(noSoftware.values.current_software, "NONE");
 });
 
 test("compatibility questions also capture a known provider for the pending software field", () => {
@@ -398,12 +407,12 @@ test("compatibility questions also capture a known provider for the pending soft
   };
 
   const extracted = extractWorkflowValues(action, "Does it work with Mindbody?");
-  assert.equal(extracted.current_software, "Mindbody");
+  assert.equal(extracted.current_software, "MINDBODY");
 
   const state = createActionState(action);
   const applied = applyWorkflowValues(action, state, extracted);
   assert.deepEqual(applied.updated, ["current_software"]);
-  assert.equal(state.values.current_software, "Mindbody");
+  assert.equal(state.values.current_software, "MINDBODY");
   assert.equal(knownSoftwareProvider("Can you import from QuickBooks Online?"), "QuickBooks Online");
   assert.equal(knownSoftwareProvider("Would I need to switch from HubSpot?"), "HubSpot");
 });

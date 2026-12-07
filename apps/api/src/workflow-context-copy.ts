@@ -1,3 +1,5 @@
+import { canonicalSoftwareValue, NONE_SOFTWARE_VALUE, softwareDisplayLabel } from "./workflow-engine.js";
+
 export type WorkflowCapturedValues = {
   businessType?: string;
   software?: string;
@@ -6,20 +8,24 @@ export type WorkflowCapturedValues = {
 
 function businessTypePhrase(value: string): string {
   const normalized = value.trim().toLowerCase();
-  if (/barber/.test(normalized)) return "a barbershop";
-  if (/small\s+salon/.test(normalized)) return "a small salon";
-  if (/salon/.test(normalized)) return "a salon";
-  if (/spa/.test(normalized)) return "a spa";
-  if (/beauty\s+studio/.test(normalized)) return "a beauty studio";
-  return `a ${value.trim().toLowerCase()}`;
+  const subject = /barber/.test(normalized)
+    ? "a barbershop"
+    : /small\s+salon/.test(normalized)
+      ? "a small salon"
+      : /salon/.test(normalized)
+        ? "a salon"
+        : /spa/.test(normalized)
+          ? "a spa"
+          : /beauty\s+studio/.test(normalized)
+            ? "a beauty studio"
+            : `a ${value.trim().toLowerCase()}`;
+  return /\bstart(?:ing)?\b/.test(normalized) ? `you’re starting ${subject}` : `you run ${subject}`;
 }
 
 function softwarePhrase(value: string): string {
-  const normalized = value.trim().toLowerCase();
-  if (/^(?:no|none|nothing|not yet|not using|not currently|n\/a)$/.test(normalized)) {
-    return "you’re not using salon software yet";
-  }
-  return `you’re using ${value.trim()}`;
+  const canonical = canonicalSoftwareValue(value);
+  if (canonical === NONE_SOFTWARE_VALUE) return "you’re not using salon software today";
+  return `you’re using ${softwareDisplayLabel(value)}`;
 }
 
 function goalPhrase(value: string): string {
@@ -44,7 +50,7 @@ function joinParts(parts: string[]): string {
 
 export function renderWorkflowCapturedContext(values: WorkflowCapturedValues): string {
   const parts: string[] = [];
-  if (values.businessType?.trim()) parts.push(`you’re in ${businessTypePhrase(values.businessType)}`);
+  if (values.businessType?.trim()) parts.push(businessTypePhrase(values.businessType));
   if (values.software?.trim()) parts.push(softwarePhrase(values.software));
   if (values.goal?.trim()) parts.push(goalPhrase(values.goal));
   return joinParts(parts);

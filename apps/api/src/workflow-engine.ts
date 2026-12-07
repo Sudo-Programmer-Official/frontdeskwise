@@ -534,30 +534,69 @@ export function isSoftwareContextField(field: ActionField): boolean {
 }
 
 const knownSoftwareProviders = [
-  "QuickBooks Online",
-  "GlossGenius",
-  "Mindbody",
-  "Jackrabbit",
-  "QuickBooks",
-  "HubSpot",
-  "Booksy",
-  "Fresha",
-  "Zenoti",
-  "Vagaro",
-  "Square",
-  "Toast",
-  "Clover",
-  "Shopify",
-  "Acuity",
+  { canonical: "QUICKBOOKS_ONLINE", label: "QuickBooks Online", aliases: ["quickbooks online"] },
+  { canonical: "GLOSSGENIUS", label: "GlossGenius", aliases: ["glossgenius", "gloss genius"] },
+  { canonical: "MINDBODY", label: "Mindbody", aliases: ["mindbody", "mind body"] },
+  { canonical: "JACKRABBIT", label: "Jackrabbit", aliases: ["jackrabbit", "jack rabbit"] },
+  { canonical: "QUICKBOOKS", label: "QuickBooks", aliases: ["quickbooks"] },
+  { canonical: "HUBSPOT", label: "HubSpot", aliases: ["hubspot", "hub spot"] },
+  { canonical: "BOOKSY", label: "Booksy", aliases: ["booksy"] },
+  { canonical: "FRESHA", label: "Fresha", aliases: ["fresha"] },
+  { canonical: "ZENOTI", label: "Zenoti", aliases: ["zenoti"] },
+  { canonical: "VAGARO", label: "Vagaro", aliases: ["vagaro"] },
+  { canonical: "SQUARE", label: "Square", aliases: ["square"] },
+  { canonical: "TOAST", label: "Toast", aliases: ["toast"] },
+  { canonical: "CLOVER", label: "Clover", aliases: ["clover"] },
+  { canonical: "SHOPIFY", label: "Shopify", aliases: ["shopify"] },
+  { canonical: "ACUITY", label: "Acuity", aliases: ["acuity", "acuity scheduling"] },
 ] as const;
+
+export const NONE_SOFTWARE_VALUE = "NONE" as const;
+export type CanonicalSoftwareValue = typeof NONE_SOFTWARE_VALUE | (typeof knownSoftwareProviders)[number]["canonical"];
+
+function normalizedSoftwarePhrase(input: string): string {
+  return input
+    .trim()
+    .toLowerCase()
+    .replace(/[’']/g, " ")
+    .replace(/[^a-z0-9]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function isNoSoftwareAnswer(input: string): boolean {
+  const value = normalizedSoftwarePhrase(input);
+  return /^(?:no|nope|nah|none|nothing|not yet|not currently|not using|not currently using|n a|starting from scratch|start from scratch)$/.test(value)
+    || /^(?:not using|not use|do not use|don t use|no)\s+(?:(?:any|anything|some)?\s*)?(?:salon\s+)?software(?:\s+(?:today|currently|right now|at the moment))?$/.test(value)
+    || /^(?:not using|not use|do not use|don t use)\s+(?:anything|any software|anything today|any software today|anything currently|any software currently)$/.test(value);
+}
+
+/** Resolve a conversational software answer to a stable internal value. */
+export function canonicalSoftwareValue(input: string): string | null {
+  const value = normalizedSoftwarePhrase(input);
+  if (!value) return null;
+  if (isNoSoftwareAnswer(value)) return NONE_SOFTWARE_VALUE;
+  const provider = knownSoftwareProviders.find((candidate) => candidate.aliases.some((alias) => {
+    const normalizedAlias = normalizedSoftwarePhrase(alias);
+    return value === normalizedAlias || value.includes(` ${normalizedAlias} `)
+      || value.startsWith(`${normalizedAlias} `) || value.endsWith(` ${normalizedAlias}`);
+  }));
+  return provider?.canonical ?? null;
+}
+
+/** Convert a canonical software value back to customer-facing copy. */
+export function softwareDisplayLabel(value: string): string {
+  const canonical = canonicalSoftwareValue(value);
+  if (canonical === NONE_SOFTWARE_VALUE) return "NONE";
+  const provider = knownSoftwareProviders.find((candidate) => candidate.canonical === value || candidate.canonical === canonical);
+  return provider?.label ?? value.trim();
+}
 
 /** Return a canonical provider name when the visitor mentions a known system. */
 export function knownSoftwareProvider(input: string): string | null {
-  for (const provider of knownSoftwareProviders) {
-    const pattern = new RegExp(`\\b${provider.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\\$&")}\\b`, "i");
-    if (pattern.test(input)) return provider;
-  }
-  return null;
+  const canonical = canonicalSoftwareValue(input);
+  if (!canonical || canonical === NONE_SOFTWARE_VALUE) return null;
+  return softwareDisplayLabel(canonical);
 }
 
 /**
@@ -569,9 +608,11 @@ export function normalizeWorkflowFieldValue(field: ActionField, rawValue: string
   let value = rawValue.trim();
   if (!isSoftwareContextField(field)) return value;
   value = value.replace(/[.!?]+$/, "").trim();
+  const canonical = canonicalSoftwareValue(value);
+  if (canonical) return canonical;
   value = value.replace(/^(?:(?:we(?:'re| are)?|i(?:'m| am)?|our|my)\s+)?(?:currently\s+)?(?:using|use)\s+/i, "");
   value = value.replace(/\s+(?:right\s+now|currently|at\s+the\s+moment)$/i, "").trim();
-  return value || rawValue.trim();
+  return canonicalSoftwareValue(value) ?? (value || rawValue.trim());
 }
 
 export type WorkflowValueResolutionStatus = "MATCHED" | "AMBIGUOUS" | "NO_MATCH";
@@ -774,7 +815,7 @@ export function extractWorkflowValues(action: ActionFlow, input: string): Record
     ?? value.match(/\b(?:program|class)\s+([a-z0-9][a-z0-9 &'./-]{1,50}?)(?=\s+(?:in|at|on|for|and|but)\b|[,.!?]|$)/i)?.[1]?.trim();
   const name = value.match(/\b(?:my name is|parent(?:'s)? name is|guardian(?:'s)? name is)\s+([a-z][a-z .'-]{1,80})/i)?.[1]?.trim()
     ?? value.match(/\b(?:i am|i'm)\s+(?!(?:looking|searching|trying|interested)\b)([a-z][a-z .'-]{1,80})/i)?.[1]?.trim();
-  const softwareProvider = knownSoftwareProvider(value);
+  const softwareProvider = canonicalSoftwareValue(value);
 
   for (const field of action.fields) {
     if (field.visibility === "hidden") continue;
