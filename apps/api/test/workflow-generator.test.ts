@@ -226,11 +226,13 @@ test("HuddleMate generation is isolated from the British Swim enrollment scaffol
       },
       businessContext: {
         businessId: "huddlemate",
-        businessName: "HuddleMate",
+        businessName: "Real-time AI Assistant for Interviews, Sales Calls & Trivia",
         businessType: "software",
         summary: "AI assistant for interviews, sales calls, meetings, and trivia using resumes, job descriptions, notes, and documents.",
         pricing: { verified: true, summary: ["See verified pricing"] },
         knowledgeSummary: [{ value: "Verified features and document support." }],
+        approvedActions: [{ key: "try_demo", name: "Try HuddleMate Free", actionType: "open_link" }],
+        discoveredCtas: [{ label: "Try HuddleMate Free", url: "https://app.huddlemate.ai/signup" }],
       },
     },
   );
@@ -240,6 +242,13 @@ test("HuddleMate generation is isolated from the British Swim enrollment scaffol
   assert.equal(huddle.steps.find((step) => step.type === "redirect")?.config?.destinationUrl, "https://app.huddlemate.ai/signup");
   assert.equal(huddle.executionMode, undefined);
   assert.equal(huddle.provider, undefined);
+  assert.equal(huddle.fields.find((field) => field.key === "name")?.required, false);
+  assert.equal(huddle.fields.find((field) => field.key === "email")?.required, false);
+  assert.equal(huddle.steps.find((step) => step.id === "try-demo")?.config?.conditional, undefined);
+  assert.equal(huddle.steps.find((step) => step.id === "contact-name")?.config?.conditional, true);
+  assert.equal(huddle.steps.find((step) => step.id === "contact-email")?.config?.trigger, "explicit_support_or_human_request");
+  assert.equal(huddle.steps.find((step) => step.id === "save-lead")?.config?.conditional, true);
+  assert.ok(huddle.steps.findIndex((step) => step.id === "try-demo") < huddle.steps.findIndex((step) => step.id === "contact-name"));
   for (const forbidden of ["swim", "swimmer", "parent", "child age", "ability", "jackrabbit", "class availability", "waitlist", "swim location", "swim schedule"]) {
     assert.equal(serialized.includes(forbidden), false, `HuddleMate draft leaked ${forbidden}`);
   }

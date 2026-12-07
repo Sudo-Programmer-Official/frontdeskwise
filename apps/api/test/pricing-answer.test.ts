@@ -28,3 +28,12 @@ test("generic pricing labels never become invented plan names", () => {
   assert.equal(result?.answer, "SalonFlow starts at $65/month.");
   assert.deepEqual(result?.plans, []);
 });
+
+test("HuddleMate pricing renders free allowance, hourly usage, and contact sales", () => {
+  const result = renderDeterministicPricingAnswer("HuddleMate", [
+    { subject: "Free", valueText: "$0 · 5 free minutes per hour", value: { amount: 0, allowance: "5 free minutes per hour" } },
+    { subject: "Standard", valueText: "$9.99/hour" },
+    { subject: "Enterprise", valueText: "Contact sales", value: { type: "contact_sales" } },
+  ], "what are your plans?");
+  assert.equal(result?.answer, "HuddleMate has three plans: Free at $0 · 5 free minutes per hour, Standard at $9.99/hour, and Enterprise at Contact sales.");
+});

@@ -32,10 +32,12 @@ export type WebsitePricingCandidate = {
 type PriceMatch = {
   currency: string;
   amount: number;
-  period: "month" | "year" | null;
+  period: PricingPeriod | null;
   index: number;
   length: number;
 };
+
+type PricingPeriod = "minute" | "hour" | "day" | "week" | "month" | "year" | "user" | "seat" | "one_time";
 
 const genericHeadings = new Set([
   "pricing",
@@ -103,22 +105,28 @@ function cleanPlanName(value: string): string | null {
   return candidate;
 }
 
-function periodFromText(value: string): "month" | "year" | null {
-  if (/\b(?:month|mo|monthly)\b/i.test(value)) return "month";
-  if (/\b(?:year|yr|annual|annually)\b/i.test(value)) return "year";
+function normalizePeriod(value: string): PricingPeriod | null {
+  const normalizedValue = value.toLowerCase().replace(/\s+/g, "-");
+  if (/^(?:minute|min|minutes)$/.test(normalizedValue)) return "minute";
+  if (/^(?:hour|hr|hours)$/.test(normalizedValue)) return "hour";
+  if (/^(?:day|days)$/.test(normalizedValue)) return "day";
+  if (/^(?:week|weeks)$/.test(normalizedValue)) return "week";
+  if (/^(?:month|mo|monthly|months)$/.test(normalizedValue)) return "month";
+  if (/^(?:year|yr|annual|annually|years)$/.test(normalizedValue)) return "year";
+  if (/^(?:user|users)$/.test(normalizedValue)) return "user";
+  if (/^(?:seat|seats)$/.test(normalizedValue)) return "seat";
+  if (/^one-time$/.test(normalizedValue)) return "one_time";
   return null;
 }
 
 function priceMatches(text: string): PriceMatch[] {
   const matches: PriceMatch[] = [];
-  const pattern = /([$€£])\s*(\d{1,5}(?:[,.]\d{3})*(?:\.\d{1,2})?)\s*(?:\/\s*(month|mo|monthly|year|yr|annual|annually)|per\s+(month|mo|monthly|year|yr|annual|annually))?/gi;
+  const pattern = /([$€£])\s*(\d{1,5}(?:[,.]\d{3})*(?:\.\d{1,2})?)\s*(?:\/\s*(minute|min|hour|hr|day|week|month|mo|monthly|year|yr|annual|annually|user|seat|one[- ]?time)|per\s+(minute|min|hour|hr|day|week|month|mo|monthly|year|yr|annual|annually|user|seat|one[- ]?time)|\b(monthly|annual|annually)\b)?/gi;
   for (const match of text.matchAll(pattern)) {
     const amount = Number(match[2].replace(/,/g, ""));
-    if (!Number.isFinite(amount) || amount <= 0 || amount > 1_000_000 || match.index === undefined) continue;
-    const matchedPeriod = match[3] ?? match[4] ?? null;
-    const period = matchedPeriod
-      ? /month|mo/i.test(matchedPeriod) ? "month" : "year"
-      : periodFromText(text.slice(Math.max(0, match.index - 80), Math.min(text.length, match.index + match[0].length + 80)));
+    if (!Number.isFinite(amount) || amount < 0 || amount > 1_000_000 || match.index === undefined) continue;
+    const matchedPeriod = match[3] ?? match[4] ?? match[5] ?? null;
+    const period = matchedPeriod ? normalizePeriod(matchedPeriod) : null;
     matches.push({ currency: match[1], amount, period, index: match.index, length: match[0].length });
   }
   return matches;
@@ -135,8 +143,8 @@ function headingCandidate(chunk: PricingExtractionChunk): string | null {
   return null;
 }
 
-function planNameBefore(text: string, price: PriceMatch, chunk: PricingExtractionChunk): string | null {
-  const before = text.slice(Math.max(0, price.index - 180), price.index);
+function planNameBeforeIndex(text: string, index: number, chunk: PricingExtractionChunk): string | null {
+  const before = text.slice(Math.max(0, index - 180), index);
   const segments = before.split(/[.!?;|\n]+/).map((segment) => segment.trim()).filter(Boolean);
   const segment = segments.at(-1) ?? before;
   const marked = /(?:plan|tier|package|option)s?\b\s*(?:is|:|[-–—])?\s*([A-Za-z][A-Za-z0-9&+ -]{1,42})$/i.exec(segment)?.[1];
@@ -154,9 +162,29 @@ function planNameBefore(text: string, price: PriceMatch, chunk: PricingExtractio
   return null;
 }
 
-function valueText(price: PriceMatch): string {
+function planNameBefore(text: string, price: PriceMatch, chunk: PricingExtractionChunk): string | null {
+  return planNameBeforeIndex(text, price.index, chunk);
+}
+
+function allowanceAfterPrice(text: string, price: PriceMatch): string | null {
+  const after = text.slice(price.index + price.length, Math.min(text.length, price.index + price.length + 180));
+  const match = /\b(?:\d[\d,]*(?:\.\d+)?\s+)?(?:free\s+)?(?:minutes?|hours?|days?|weeks?|months?|users?|seats?)\s+per\s+(?:minute|hour|day|week|month|year|user|seat)\b/i.exec(after);
+  return match?.[0]?.replace(/\s+/g, " ").trim() || null;
+}
+
+function valueText(price: PriceMatch, allowance?: string | null): string {
   const amount = Number.isInteger(price.amount) ? String(price.amount) : price.amount.toFixed(2).replace(/0+$/, "").replace(/\.$/, "");
-  return `${price.currency}${amount}${price.period ? `/${price.period}` : ""}`;
+  const period = price.period === "one_time" ? "one-time" : price.period;
+  return `${price.currency}${amount}${period ? `/${period}` : ""}${allowance ? ` · ${allowance}` : ""}`;
+}
+
+function contactSalesMatches(text: string): Array<{ index: number; length: number }> {
+  const matches: Array<{ index: number; length: number }> = [];
+  const pattern = /\b(?:contact\s+(?:sales|us|our\s+team)|let(?:'|’)?s\s+talk|talk\s+to\s+sales|custom\s+pricing|call\s+for\s+pricing)\b/gi;
+  for (const match of text.matchAll(pattern)) {
+    if (match.index !== undefined) matches.push({ index: match.index, length: match[0].length });
+  }
+  return matches;
 }
 
 function sourceLooksLikePricing(source: PricingExtractionSource, content: string): boolean {
@@ -213,8 +241,29 @@ export function extractWebsitePricingCandidates(input: {
           amount: price.amount,
           currency: price.currency,
           ...(price.period ? { billingPeriod: price.period } : {}),
+          ...(allowanceAfterPrice(content, price) ? { allowance: allowanceAfterPrice(content, price) } : {}),
         },
-        valueText: valueText(price),
+        valueText: valueText(price, allowanceAfterPrice(content, price)),
+        sourceId: chunk.sourceId,
+        sourceUrl: source.url,
+        sourceLabel: source.title || source.url,
+        sourceHash: source.contentHash ?? null,
+        observedAt: input.observedAt ?? source.lastCrawledAt ?? new Date().toISOString(),
+        confidence: 0.94,
+      });
+    }
+    for (const contactSales of contactSalesMatches(content)) {
+      const subject = planNameBeforeIndex(content, contactSales.index, chunk);
+      if (!subject) continue;
+      const key = `${chunk.sourceId}|${normalized(subject)}|plan price`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      candidates.push({
+        kind: "pricing",
+        subject,
+        predicate: "plan price",
+        value: { plan: subject, type: "contact_sales" },
+        valueText: "Contact sales",
         sourceId: chunk.sourceId,
         sourceUrl: source.url,
         sourceLabel: source.title || source.url,

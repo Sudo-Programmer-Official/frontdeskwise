@@ -87,3 +87,35 @@ test("keeps repeated pricing markup within one active source key", () => {
   assert.equal(candidates[0]?.subject, "Business Your Banner");
   assert.equal(candidates[0]?.valueText, "$65/month");
 });
+
+test("HuddleMate pricing cards promote zero, usage-based, and contact-sales facts", () => {
+  const candidates = extractWebsitePricingCandidates({
+    sources: [{
+      id: "huddlemate-pricing",
+      url: "https://app.huddlemate.ai/pricing",
+      title: "HuddleMate Pricing",
+      pageType: "pricing",
+      contentHash: "huddlemate-pricing-v1",
+      lastCrawledAt: "2026-12-06T12:00:00.000Z",
+    }],
+    chunks: [{
+      sourceId: "huddlemate-pricing",
+      content: "Pricing Free $0 5 free minutes per hour Standard $9.99 per hour Enterprise Let's Talk",
+      metadata: { headingPath: ["Pricing"] },
+    }],
+  });
+
+  assert.deepEqual(candidates.map((candidate) => [candidate.subject, candidate.valueText]), [
+    ["Free", "$0 · 5 free minutes per hour"],
+    ["Standard", "$9.99/hour"],
+    ["Enterprise", "Contact sales"],
+  ]);
+  assert.deepEqual(candidates.map((candidate) => candidate.value), [
+    { plan: "Free", amount: 0, currency: "$", allowance: "5 free minutes per hour" },
+    { plan: "Standard", amount: 9.99, currency: "$", billingPeriod: "hour" },
+    { plan: "Enterprise", type: "contact_sales" },
+  ]);
+  assert.equal(candidates.every((candidate) => candidate.sourceUrl === "https://app.huddlemate.ai/pricing"), true);
+  assert.equal(candidates.every((candidate) => candidate.sourceHash === "huddlemate-pricing-v1"), true);
+  assert.equal(candidates.every((candidate) => candidate.observedAt === "2026-12-06T12:00:00.000Z"), true);
+});

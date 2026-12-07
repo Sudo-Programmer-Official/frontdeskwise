@@ -465,7 +465,24 @@ const workflowMetadata = computed(() => {
         ? { name: metadata.name, actionId: metadata.actionId }
         : null;
 });
-const workflowTitle = computed(() => workflowMetadata.value?.name || workflowDraft.value?.name || "Workflow");
+function ownerFacingBusinessName() {
+    const businessContext = props.businessContext;
+    const declared = businessContext?.businessName?.trim() || props.businessName?.trim() || "";
+    const evidence = [
+        ...(businessContext?.approvedActions ?? []).map((action) => action.name),
+        ...(businessContext?.discoveredCtas ?? []).map((cta) => cta.label),
+    ].join(" ");
+    const ctaBrand = /\b(?:try|start|use|join|explore|discover)\s+(?:the\s+)?([A-Z][A-Za-z0-9&.'-]*(?:\s+[A-Z][A-Za-z0-9&.'-]*){0,2})\s+(?:free|trial|demo|now|today)\b/i.exec(evidence)?.[1]?.trim();
+    return ctaBrand || declared;
+}
+function ownerFacingWorkflowName(value) {
+    const businessName = ownerFacingBusinessName();
+    if (!businessName || !/^Help visitors get started with\s+/i.test(value))
+        return value;
+    const isSeoDescriptor = /real[- ]time\s+ai\s+assistant|assistant\s+for\s+(?:interviews|sales|trivia)/i.test(value);
+    return isSeoDescriptor ? `Help visitors get started with ${businessName}` : value;
+}
+const workflowTitle = computed(() => ownerFacingWorkflowName(workflowMetadata.value?.name || workflowDraft.value?.name || "Workflow"));
 const workflowOutcomeAction = computed(() => {
     const actionId = workflowMetadata.value?.actionId || workflowDraft.value?.id;
     return allActions.value.find((action) => action.id === actionId) ?? workflowDraft.value;
@@ -500,7 +517,11 @@ const workflowStatusSummary = computed(() => {
             : workflowStatus(selectedWorkflow.value ?? {}) === "LIVE_WITH_UNPUBLISHED_CHANGES"
                 ? "Live · unpublished changes"
                 : "Draft";
-    return `${status} · ${draftSteps.value.length} step${draftSteps.value.length === 1 ? "" : "s"} · ${providerSummary.value}`;
+    const conditionalCount = draftSteps.value.length - workflowMainPathCount.value;
+    const stepSummary = conditionalCount > 0
+        ? `${workflowMainPathCount.value} main step${workflowMainPathCount.value === 1 ? "" : "s"} · ${conditionalCount} side path${conditionalCount === 1 ? "" : "s"}`
+        : `${draftSteps.value.length} step${draftSteps.value.length === 1 ? "" : "s"}`;
+    return `${status} · ${stepSummary} · ${providerSummary.value}`;
 });
 const selectedWorkflowPerformance = computed(() => {
     const selected = selectedWorkflow.value;
@@ -756,7 +777,7 @@ function workflowNameForTemplate(key) {
 function workflowDisplayName(action) {
     const value = workflowCompletion(action).workflow;
     if (value && typeof value === "object" && typeof value.name === "string" && String(value.name).trim())
-        return String(value.name).trim();
+        return ownerFacingWorkflowName(String(value.name).trim());
     return action.name;
 }
 function actionHasWorkflow(action) {

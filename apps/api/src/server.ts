@@ -3069,7 +3069,10 @@ function websitePricingFactsForBusiness(
   sources = business.sources,
   chunks = business.chunks,
 ): BusinessFact[] {
-  const trustedWebsite = business.ownershipStatus === "verified";
+  // Internal reference businesses use the same deterministic promotion path
+  // as an ownership-verified site. Public customer sites still need domain
+  // verification before website evidence can become a critical VERIFIED fact.
+  const trustedWebsite = business.ownershipStatus === "verified" || business.isInternalDemo;
   return extractWebsitePricingCandidates({
     sources: sources
       .filter((source) => source.contentType === "web_page")
@@ -8431,7 +8434,11 @@ async function workspacePayload(business: Business) {
     business: {
       id: business.id,
       organizationId: workspaceOrganizationId,
-      name: business.name,
+      // Keep the crawled SEO title available for diagnostics, but use the
+      // deterministic brand identity in owner-facing workspace surfaces.
+      name: customerBusinessName(business),
+      brandName: customerBusinessName(business),
+      seoTitle: business.name,
       location: business.location,
       vertical: business.vertical,
       websiteUrl: business.websiteUrl,
@@ -8442,9 +8449,9 @@ async function workspacePayload(business: Business) {
       source: "website",
     },
     suggestedQuestions: [
-      `What services does ${business.name} offer?`,
+      `What services does ${customerBusinessName(business)} offer?`,
       businessTerms.length ? `What should I know about ${businessTerms.join(" ")}?` : "How do I get started?",
-      `How can I contact ${business.name}?`,
+      `How can I contact ${customerBusinessName(business)}?`,
     ],
     ownership: {
       status: business.ownershipStatus,
@@ -8916,7 +8923,14 @@ function verifiedBusinessFactsForAnswer(business: Business): BusinessFact[] {
 }
 
 function looksLikeBusinessDescriptor(value: string): boolean {
-  return /local[_ -]?business|salon management software|management software|more bookings|software for|^business$/i.test(value.trim());
+  return /local[_ -]?business|salon management software|management software|more bookings|software for|real[- ]time\s+ai\s+assistant|assistant\s+for\s+(?:interviews|sales|trivia)|^business$/i.test(value.trim());
+}
+
+function brandNameFromEvidence(evidence: string): string | null {
+  const ctaBrand = /\b(?:try|start|use|join|explore|discover)\s+(?:the\s+)?([A-Z][A-Za-z0-9&.'-]*(?:\s+[A-Z][A-Za-z0-9&.'-]*){0,2})\s+(?:free|trial|demo|now|today)\b/i.exec(evidence)?.[1]?.trim();
+  if (ctaBrand && !/^(?:the|free|trial|demo)$/i.test(ctaBrand)) return ctaBrand;
+  const camelCaseBrand = /\b[A-Z][a-z]+[A-Z][A-Za-z0-9]*\b/.exec(evidence)?.[0];
+  return camelCaseBrand && !/^assistant$/i.test(camelCaseBrand) ? camelCaseBrand : null;
 }
 
 function customerBusinessName(business: Business): string {
@@ -8929,11 +8943,12 @@ function customerBusinessName(business: Business): string {
     ...business.chunks.slice(0, 80).map((chunk) => chunk.content),
   ].filter(Boolean).join(" ");
   const explicit = /\b(?:canonical\s+brand(?:\s+name)?|brand(?:\s+name)?|business\s+name)\s*[:\-]\s*([A-Z][A-Za-z0-9&.'-]*(?:\s+[A-Z][A-Za-z0-9&.'-]*){0,2})/i.exec(evidence)?.[1]?.trim();
+  const evidenceBrand = brandNameFromEvidence(evidence);
   const candidate = [...evidence.matchAll(/\b([A-Z][A-Za-z0-9]*(?:Flow|AI|CRM|Hub|Works|Labs|Studio))\b/g)]
     .map((match) => match[1])
     .find((value) => !/^assistant$/i.test(value));
-  if (looksLikeBusinessDescriptor(declared)) return explicit || candidate || declared;
-  return declared || explicit || candidate || "the business";
+  if (looksLikeBusinessDescriptor(declared)) return explicit || evidenceBrand || candidate || declared;
+  return declared || explicit || evidenceBrand || candidate || "the business";
 }
 
 function customerOwnedCopyTerms(business: Business): string[] {
@@ -9064,7 +9079,7 @@ function workflowPricingAnswer(
 
   const pricedFacts = pricingFacts
     .filter((fact) => !audience || !(audience.competing.test(`${fact.subject} ${fact.predicate} ${fact.valueText}`) && !audience.target.test(`${fact.subject} ${fact.predicate} ${fact.valueText}`)))
-    .filter((fact) => /\$|€|£|\/month|per month|monthly|free/i.test(fact.valueText))
+    .filter((fact) => /\$|€|£|\/(?:minute|hour|day|week|month|year|user|seat|one-time)|per\s+(?:minute|hour|day|week|month|year|user|seat)|monthly|annual|free|contact\s+sales/i.test(`${fact.valueText} ${JSON.stringify(fact.value)}`))
     .filter((fact, index, facts) => facts.findIndex((candidate) => `${candidate.subject}|${candidate.valueText}`.toLowerCase() === `${fact.subject}|${fact.valueText}`.toLowerCase()) === index)
     .sort((left, right) => {
       const pagePriority = Number(samePage(right)) - Number(samePage(left));

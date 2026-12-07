@@ -482,8 +482,11 @@ function generatedFields(intent: WorkflowIntent, context: WorkflowGenerationCont
         field("use_case", "Use case", "select", `What would you mainly use ${businessLabel(context)} for?`, true, ["Interview", "Sales call", "Meeting", "Trivia", "Something else"]),
         field("help_needed", "What help do you need?", "select", "What would you like help with?", true, ["Getting started", "Understanding features", "Pricing", "Using my notes or documents", "Something else"]),
         field("context_materials", "Resume, job description, or notes", "select", "Do you have a resume, job description, meeting notes, or other documents you want to use?", false, ["Yes", "No", "Not sure"]),
-        field("name", "Name", "text", "What’s your name?"),
-        field("email", "Email", "email", "What email address should we use?"),
+        // Self-serve software journeys should not gate the primary signup
+        // action on lead capture. These fields remain available to the
+        // conditional support/enterprise path below.
+        field("name", "Name", "text", "What’s your name?", false),
+        field("email", "Email", "email", "What email address should we use?", false),
       ];
     }
     const businessType = naturalBusinessType(context);
@@ -510,9 +513,12 @@ function canonicalBusinessName(context: WorkflowGenerationContext): string {
     ...(business?.approvedActions ?? []).map((item) => `${item.key} ${item.name}`),
     ...(business?.discoveredCtas ?? []).flatMap((item) => [item.label, item.url]),
   ].filter(Boolean).join(" ");
+  const explicit = /\b(?:canonical\s+brand(?:\s+name)?|brand(?:\s+name)?|business\s+name)\s*[:\-]\s*([A-Z][A-Za-z0-9&.'-]*(?:\s+[A-Z][A-Za-z0-9&.'-]*){0,2})/i.exec(evidence)?.[1]?.trim();
+  const ctaBrand = /\b(?:try|start|use|join|explore|discover)\s+(?:the\s+)?([A-Z][A-Za-z0-9&.'-]*(?:\s+[A-Z][A-Za-z0-9&.'-]*){0,2})\s+(?:free|trial|demo|now|today)\b/i.exec(evidence)?.[1]?.trim();
   const brandCandidates = [...evidence.matchAll(/\b([A-Z][A-Za-z0-9]*(?:Flow|AI|CRM|Hub|Works|Labs|Studio))\b/g)].map((match) => match[1]);
-  const brand = brandCandidates.find((candidate) => !/^business$/i.test(candidate));
-  const declaredIsDescriptor = !declared || /local[_ -]?business|software|management|more bookings|^business$/i.test(declared);
+  const camelCaseBrand = /\b[A-Z][a-z]+[A-Z][A-Za-z0-9]*\b/.exec(evidence)?.[0];
+  const brand = explicit || (ctaBrand && !/^(?:the|free|trial|demo)$/i.test(ctaBrand) ? ctaBrand : null) || brandCandidates.find((candidate) => !/^business$/i.test(candidate)) || camelCaseBrand;
+  const declaredIsDescriptor = !declared || /local[_ -]?business|software|management|more bookings|real[- ]time\s+ai\s+assistant|assistant\s+for\s+(?:interviews|sales|trivia)|^business$/i.test(declared);
   return declaredIsDescriptor ? (brand || "this business") : declared;
 }
 
@@ -762,26 +768,58 @@ function businessFitSteps(context: WorkflowGenerationContext, ownerGoal: string)
     generationStatus: integrationsKnown ? "verified" : "missing",
     generationReason: integrationsKnown ? "Answers integration questions only from verified services, providers, or Business Brain knowledge." : "Missing information — no verified integration details are available.",
   }));
-  steps.push(withGenerationReason(capture("contact-name", "Name", "name", "What’s your name?"), {
-    generationSource: "owner_goal",
-    generationStatus: "suggested",
-    generationReason: "Required for lead capture before offering the demo path.",
-  }));
-  steps.push(withGenerationReason(capture("contact-email", "Email", "email", "What email address should we use?"), {
-    generationSource: "owner_goal",
-    generationStatus: "suggested",
-    generationReason: "Required for lead capture and demo follow-up.",
-  }));
-  steps.push(withGenerationReason({
-    id: "save-lead",
-    type: "create_lead",
-    label: "Save lead",
-    config: { ...interruptionConfig, failureBehavior: "handoff" },
-  }, {
-    generationSource: "owner_goal",
-    generationStatus: "suggested",
-    generationReason: "Saves the captured contact details before the conversion action is offered.",
-  }));
+  if (softwareBusiness) {
+    const conditionalContact = (step: WorkflowStepDraft): WorkflowStepDraft => ({
+      ...step,
+      config: {
+        ...(step.config ?? {}),
+        conditional: true,
+        trigger: "explicit_support_or_human_request",
+        leadCaptureReason: "Only collect contact details when the visitor asks for team, enterprise, or account help.",
+      },
+    });
+    steps.push(withGenerationReason(conditionalContact(capture("contact-name", "Name", "name", "What’s your name?")), {
+      generationSource: "industry_pattern",
+      generationStatus: "suggested",
+      generationReason: "Optional support-path capture; it does not block the self-serve signup action.",
+    }));
+    steps.push(withGenerationReason(conditionalContact(capture("contact-email", "Email", "email", "What email address should we use?")), {
+      generationSource: "industry_pattern",
+      generationStatus: "suggested",
+      generationReason: "Optional support-path capture for team, enterprise, or account follow-up.",
+    }));
+    steps.push(withGenerationReason({
+      id: "save-lead",
+      type: "create_lead",
+      label: "Save lead",
+      config: { ...interruptionConfig, conditional: true, trigger: "explicit_support_or_human_request", failureBehavior: "handoff", leadCaptureReason: "Only save a lead when the visitor requests human or account help." },
+    }, {
+      generationSource: "industry_pattern",
+      generationStatus: "suggested",
+      generationReason: "Saves contact details only for an explicit support, enterprise, or human-help request.",
+    }));
+  } else {
+    steps.push(withGenerationReason(capture("contact-name", "Name", "name", "What’s your name?"), {
+      generationSource: "owner_goal",
+      generationStatus: "suggested",
+      generationReason: "Required for lead capture before offering the demo path.",
+    }));
+    steps.push(withGenerationReason(capture("contact-email", "Email", "email", "What email address should we use?"), {
+      generationSource: "owner_goal",
+      generationStatus: "suggested",
+      generationReason: "Required for lead capture and demo follow-up.",
+    }));
+    steps.push(withGenerationReason({
+      id: "save-lead",
+      type: "create_lead",
+      label: "Save lead",
+      config: { ...interruptionConfig, failureBehavior: "handoff" },
+    }, {
+      generationSource: "owner_goal",
+      generationStatus: "suggested",
+      generationReason: "Saves the captured contact details before the conversion action is offered.",
+    }));
+  }
   if (conversionUsesRequestDemo) {
     steps.push(withGenerationReason({
       id: "request-demo",
