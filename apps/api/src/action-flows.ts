@@ -1,6 +1,7 @@
 import type { ActionConnectorSettings } from "./action-connectors.js";
 import type { CustomerVerificationState, ProviderOperationRecord } from "./provider-capabilities.js";
 import type { WebsiteActionCandidate, WebsiteActionType } from "./website-actions.js";
+import { deterministicSemanticInterpretation, deterministicVisitorRequest } from "./semantic-interpretation.js";
 
 export const BUSINESS_ACTION_TYPES = [
   "open_link",
@@ -955,30 +956,23 @@ export type VisitorRequestClassification = {
 };
 
 export function classifyVisitorRequest(question: string): VisitorRequestClassification {
-  const value = normalize(question);
-  const informational = /^(how|what|when|where|why|does|is|are|can i|could i|tell me|explain)\b/.test(value)
-    || /\bhow does\b|\bwhat happens\b|\bwhat is the process\b/.test(value);
-  const explicitRequest = /^(i want|i d like|id like|i need|please|help me|find|sign|enroll|register|book|schedule|request|get|try|see|view|watch|explore|open|call|connect me|send me|take me|let s|lets|join)\b/.test(value)
-    || /\b(sign my child up|sign me up|book an appointment|schedule service|request a demo|book a demo|try the demo|see the demo|open the demo|join the waitlist|call now|call emergency)\b/.test(value)
-    || /^(?:can|could)\s+(?:someone|you|a team|the team)\b.*\b(?:demo|walk me through|talk to)\b/.test(value);
-  const pricingKnowledge = /\b(pricing|price|prices|cost|costs|how much)\b/.test(value)
-    && !/\b(request|requesting|get|getting|quote|estimate|book|schedule|appointment)\b/.test(value);
-  let actionIntent = "general";
-  if (/\b(choose|choosing|recommend|right|best)\b.{0,32}\bplans?\b|\bplans?\b.{0,32}\b(choose|recommend|right|best)\b|\bsolo\b|\bteam\b.{0,24}\bplans?\b/.test(value)) actionIntent = "plan_selection";
-  else if (/demo/.test(value)) actionIntent = "demo";
-  else if (/sign my child up|sign me up|enroll|registration|new student|current student|swim(?:ming)?\s+lessons?|lessons?\s+for\s+(?:my|a)\s+(?:child|kid|student)/.test(value)) actionIntent = "enrollment";
-  else if (/find.*(?:daycare|childcare)|(?:daycare|childcare).*(?:find|search)|search.*(?:daycare|childcare)/.test(value)) actionIntent = "daycare_search";
-  else if (/claim|list my daycare|add my daycare|own a daycare/.test(value)) actionIntent = "provider_onboarding";
-  else if (/tour|visit the (daycare|school)/.test(value)) actionIntent = "tour";
-  else if (/book|appointment|schedule|reserve|birthday|open play/.test(value)) actionIntent = "booking";
-  else if (/quote|estimate|how much|cost|pricing/.test(value)) actionIntent = "quote";
-  else if (/consult|specialist/.test(value)) actionIntent = "consultation";
-  else if (/waitlist|waiting list/.test(value)) actionIntent = "waitlist";
-  else if (/emergency|urgent/.test(value)) actionIntent = "emergency";
-  else if (/contact|reach|talk to someone|call me|call now/.test(value)) actionIntent = "lead";
-  if (pricingKnowledge) return { mode: "informational", actionIntent: "quote", confidence: 0.93, reason: "pricing_information_request" };
-  if (explicitRequest && !informational) return { mode: "transactional", actionIntent, confidence: 0.94, reason: "explicit_action_request" };
-  return { mode: "informational", actionIntent, confidence: informational ? 0.93 : 0.72, reason: informational ? "explanatory_question" : "no_explicit_action_request" };
+  const semantic = deterministicSemanticInterpretation(question);
+  if (semantic?.action) {
+    return {
+      mode: semantic.action.mode,
+      actionIntent: semantic.action.intent,
+      confidence: semantic.confidence,
+      reason: semantic.action.reason
+        ?? (semantic.action.mode === "transactional" ? "explicit_action_request" : semantic.action.intent === "quote" ? "pricing_information_request" : "shared_semantic_interpretation"),
+    };
+  }
+  const fallback = deterministicVisitorRequest(question);
+  return {
+    mode: fallback.mode,
+    actionIntent: fallback.intent,
+    confidence: fallback.confidence,
+    reason: fallback.reason,
+  };
 }
 
 export function inferActionIntent(question: string): string {

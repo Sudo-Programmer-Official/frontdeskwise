@@ -274,6 +274,13 @@ import { buildCanonicalBusinessModel, createBusinessContextSnapshot, type Busine
 import { preserveWorkflowGoal } from "./workflow-goal.js";
 import { canonicalPricingSourceTrust, extractWebsitePricingCandidates, pricingSourceTrust, type PricingSourceTrust } from "./pricing-extraction.js";
 import { answerConversationAcknowledgement, answerConversationStateQuestion, classifyConversationalIntent, type ConversationStateSnapshot } from "./conversation-state.js";
+import {
+  interpretVisitorMessage,
+  SEMANTIC_INTERPRETATION_SHADOW_FLAG,
+  type SemanticInterpretationRun,
+  type SemanticWorkflowContext,
+} from "./semantic-interpretation.js";
+import { semanticRouteAgreement, semanticShadowOutcome, summarizeSemanticShadowByIntent, summarizeSemanticShadowCounts, type SemanticShadowOutcome } from "./semantic-rollout-metrics.js";
 import { buildExecutiveAnalytics } from "./executive-analytics.js";
 import {
   customerSafeFallbacks,
@@ -803,6 +810,7 @@ type ConversationEventType =
   | "INTERNAL_NOTE_ADDED"
   | "AI_RESPONSE_SENT"
   | "CONVERSATION_DECISION_TRACE"
+  | "SEMANTIC_INTERPRETATION_SHADOW"
   | "LOOP_GUARD_TRIGGERED";
 
 type Message = {
@@ -1193,6 +1201,7 @@ const FEATURE_FLAG_CACHE_TTL_MS = 5_000;
 const FEATURE_FLAG_RESPONSE_VALIDATION_SEMANTIC_VERIFIER = "response_validation.semantic_verifier";
 const DEFAULT_FEATURE_FLAG_FALLBACKS: Record<string, boolean> = {
   [FEATURE_FLAG_RESPONSE_VALIDATION_SEMANTIC_VERIFIER]: true,
+  [SEMANTIC_INTERPRETATION_SHADOW_FLAG]: process.env.FRONTDESKWISE_SEMANTIC_INTERPRETATION_SHADOW?.trim().toLowerCase() === "true",
 };
 const DEMO_ACCESS_TTL_MS = 48 * 60 * 60 * 1_000;
 function invalidateBusinessRuntimeCache(businessId: string): void {
@@ -10643,6 +10652,9 @@ type ConversationDecisionTraceContext = {
   actionBefore: ActionFlow | null;
   stateBefore: ConversationActionState | null;
   handoffStateBefore: ReturnType<typeof runtimeHandoffState>;
+  semanticInterpretation: SemanticInterpretationRun | null;
+  semanticShadowEnabled: boolean;
+  semanticShadowReason: FeatureFlagDecision["reason"] | null;
 };
 
 function cloneConversationActionState(state: ConversationActionState | null | undefined): ConversationActionState | null {
@@ -13305,7 +13317,7 @@ async function recordConversationEvent(
     );
   } catch (error) {
     const errorCode = asRecord(error).code;
-    const rollingEventSchema = ["CONVERSATION_DECISION_TRACE", "LOOP_GUARD_TRIGGERED", "HANDOFF_FOLLOW_UP_PENDING"].includes(eventType) && errorCode === "23514";
+    const rollingEventSchema = ["CONVERSATION_DECISION_TRACE", "SEMANTIC_INTERPRETATION_SHADOW", "LOOP_GUARD_TRIGGERED", "HANDOFF_FOLLOW_UP_PENDING"].includes(eventType) && errorCode === "23514";
     if (isMissingDatabaseColumn(error)) {
       await pool.query(
         `insert into conversation_events
@@ -13313,7 +13325,7 @@ async function recordConversationEvent(
          values ($1, $2, $3, $4, $5, $6, $7, $8)`,
         [event.id, business.id, conversation.id, event.eventType, actorUserId, actorType, JSON.stringify(enrichedMetadata), event.createdAt],
       ).catch((fallbackError) => {
-        if (!isMissingDatabaseTable(fallbackError) && !(["CONVERSATION_DECISION_TRACE", "LOOP_GUARD_TRIGGERED", "HANDOFF_FOLLOW_UP_PENDING"].includes(eventType) && asRecord(fallbackError).code === "23514")) throw fallbackError;
+        if (!isMissingDatabaseTable(fallbackError) && !(["CONVERSATION_DECISION_TRACE", "SEMANTIC_INTERPRETATION_SHADOW", "LOOP_GUARD_TRIGGERED", "HANDOFF_FOLLOW_UP_PENDING"].includes(eventType) && asRecord(fallbackError).code === "23514")) throw fallbackError;
       });
       return;
     }
@@ -14156,6 +14168,52 @@ function experienceTraceForTurn(
   };
 }
 
+async function recordSemanticInterpretationShadowEvent(
+  business: Business,
+  conversation: Conversation,
+  context: ConversationDecisionTraceContext,
+  result: ConversationAnswerResult,
+  run: SemanticInterpretationRun,
+): Promise<void> {
+  const legacyDecision = {
+    route: context.orchestration.route,
+    conversationalIntent: context.orchestration.conversationalIntent,
+    actionIntent: context.orchestration.actionIntent,
+    requestMode: context.orchestration.requestMode,
+    activeWorkflow: Boolean(context.actionBefore?.steps?.length && context.stateBefore?.status === "active"),
+  };
+  const routeAgreement = semanticRouteAgreement(run.interpretation, legacyDecision);
+  const shadowOutcome = semanticShadowOutcome(run, legacyDecision);
+  await recordConversationEvent(business, conversation, "SEMANTIC_INTERPRETATION_SHADOW", "system", null, {
+    trace_version: 1,
+    trace_kind: "semantic_interpretation_shadow",
+    turn_id: context.turnId,
+    raw_message_redacted: run.rawMessageRedacted,
+    method: run.method,
+    confidence_policy: run.confidencePolicy,
+    fallback_reason: run.fallbackReason ?? null,
+    interpretation: run.interpretation,
+    candidate: run.candidate ?? null,
+    legacy_route: context.orchestration.route,
+    legacy_intent: context.orchestration.conversationalIntent,
+    legacy_action_intent: context.orchestration.actionIntent,
+    legacy_request_mode: context.orchestration.requestMode,
+    route_agreement: routeAgreement,
+    semantic_outcome: shadowOutcome,
+    semantic_override: shadowOutcome === "improvement" || shadowOutcome === "regression",
+    response: {
+      grounded: result.grounded,
+      retrieval_mode: result.retrieval.mode,
+      confidence_band: result.confidenceBand,
+    },
+    usage: run.usage,
+  }, {
+    workflow: context.actionBefore,
+    model: { route: run.usage.model ? "tier1" : "tier0", name: run.usage.model },
+    correlationId: context.turnId,
+  });
+}
+
 async function persistExperienceSignals(
   business: Business,
   conversation: Conversation | null,
@@ -14357,6 +14415,29 @@ async function recordConversationDecisionTrace(
     explicitIntent: context.orchestration.actionIntent,
     request_mode: context.orchestration.requestMode,
     reason: context.orchestration.reason,
+    semantic_interpretation_shadow: {
+      enabled: context.semanticShadowEnabled,
+      flag_reason: context.semanticShadowReason,
+    },
+    semantic_interpretation: context.semanticInterpretation
+      ? {
+        schema_version: 1,
+        raw_message_redacted: context.semanticInterpretation.rawMessageRedacted,
+        method: context.semanticInterpretation.method,
+        confidence_policy: context.semanticInterpretation.confidencePolicy,
+        fallback_reason: context.semanticInterpretation.fallbackReason ?? null,
+        interpretation: context.semanticInterpretation.interpretation,
+        candidate: context.semanticInterpretation.candidate ?? null,
+        route_agreement: semanticRouteAgreement(context.semanticInterpretation.interpretation, {
+          route: context.orchestration.route,
+          conversationalIntent: context.orchestration.conversationalIntent,
+          actionIntent: context.orchestration.actionIntent,
+          requestMode: context.orchestration.requestMode,
+          activeWorkflow: Boolean(context.actionBefore?.steps?.length && context.stateBefore?.status === "active"),
+        }),
+        usage: context.semanticInterpretation.usage,
+      }
+      : null,
     active_workflow_state: context.stateBefore?.status ?? null,
     activeWorkflowState: context.stateBefore?.status ?? null,
     pending_step_id: context.orchestration.pendingStepId,
@@ -14555,6 +14636,31 @@ async function withConversationTurnLock<T>(conversationId: string, task: () => P
   }
 }
 
+function semanticWorkflowContextForAction(
+  action: ActionFlow | null,
+  state: ConversationActionState | null | undefined,
+): SemanticWorkflowContext | undefined {
+  if (!action || !state || state.status !== "active") return undefined;
+  const step = currentWorkflowStep(action, state);
+  if (!step) return { activeWorkflow: true };
+  const field = step.fieldKey
+    ? action.fields.find((candidate) => candidate.key === step.fieldKey || candidate.id === step.fieldKey)
+    : null;
+  const allowedValues = field?.options ?? step.options ?? [];
+  return {
+    activeWorkflow: true,
+    pendingField: field?.key ?? step.fieldKey ?? null,
+    ...(allowedValues.length ? { allowedValues: allowedValues.slice(0, 20) } : {}),
+  };
+}
+
+function semanticPriorTurns(conversation: Conversation): Array<{ role: "user" | "assistant"; content: string }> {
+  return conversation.messages
+    .filter((message) => message.role === "user" || message.role === "assistant")
+    .slice(-4)
+    .map((message) => ({ role: message.role as "user" | "assistant", content: message.content.slice(0, 240) }));
+}
+
 async function recordConversationQuestion(business: Business, conversation: Conversation, question: string, options: { currentPage?: string | null; clientMessageId?: string; diagnostics?: boolean } = {}) {
   return withConversationTurnLock(conversation.id, () => recordConversationQuestionUnlocked(business, conversation, question, options));
 }
@@ -14566,6 +14672,29 @@ async function recordConversationQuestionUnlocked(business: Business, conversati
     ? { action: activeAction, state: conversation.actionState }
     : undefined;
   const handoffStateBefore = runtimeHandoffState(conversation.status);
+  let semanticShadowDecision: FeatureFlagDecision | null = null;
+  let semanticInterpretationPromise: Promise<SemanticInterpretationRun | null> | null = null;
+  try {
+    semanticShadowDecision = await evaluateServerFeatureFlag(SEMANTIC_INTERPRETATION_SHADOW_FLAG, {
+      organizationId: business.organizationId,
+      businessId: business.id,
+      isInternal: business.isInternalDemo === true,
+    });
+    if (semanticShadowDecision.enabled && !["HUMAN_ACTIVE", "AI_ASSISTED"].includes(conversation.status)) {
+      semanticInterpretationPromise = interpretVisitorMessage({
+        message: question,
+        workflow: semanticWorkflowContextForAction(activeAction, conversation.actionState),
+        priorTurns: semanticPriorTurns(conversation),
+      }).catch((error) => {
+        app.log.warn({ error: error instanceof Error ? error.message : "unknown semantic interpretation failure", businessId: business.id, conversationId: conversation.id }, "Semantic interpretation shadow run failed");
+        return null;
+      });
+    }
+  } catch (error) {
+    // Semantic interpretation is shadow telemetry. It must never make the
+    // authoritative deterministic route fail or delay a customer answer.
+    app.log.warn({ error: error instanceof Error ? error.message : "unknown semantic interpretation failure", businessId: business.id, conversationId: conversation.id }, "Semantic interpretation shadow run failed");
+  }
   const orchestration = decideConversationRoute({ message: question, activeAction, actionState: conversation.actionState, handoffState: handoffStateBefore });
   const traceContext: ConversationDecisionTraceContext = {
     turnId: options.clientMessageId ?? randomUUID(),
@@ -14574,15 +14703,29 @@ async function recordConversationQuestionUnlocked(business: Business, conversati
     actionBefore: activeAction,
     stateBefore: cloneConversationActionState(conversation.actionState),
     handoffStateBefore,
+    semanticInterpretation: null,
+    semanticShadowEnabled: semanticShadowDecision?.enabled === true,
+    semanticShadowReason: semanticShadowDecision?.reason ?? null,
   };
-  const persistTurn = (result: ConversationAnswerResult) => persistConversationExchange(
-    business,
-    conversation,
-    question,
-    result,
-    options.clientMessageId,
-    traceContext,
-  );
+  const persistTurn = async (result: ConversationAnswerResult) => {
+    const persisted = await persistConversationExchange(
+      business,
+      conversation,
+      question,
+      result,
+      options.clientMessageId,
+      traceContext,
+    );
+    if (semanticInterpretationPromise) {
+      void semanticInterpretationPromise.then((run) => {
+        if (!run) return;
+        return recordSemanticInterpretationShadowEvent(business, conversation, traceContext, persisted, run);
+      }).catch((error) => {
+        app.log.warn({ error: error instanceof Error ? error.message : "unknown semantic shadow telemetry failure", businessId: business.id, conversationId: conversation.id }, "Semantic interpretation shadow telemetry failed");
+      });
+    }
+    return persisted;
+  };
   if (conversation.status === "CONTACT_REQUIRED") {
     const captured = await completeHandoffContactCapture(business, conversation, question, options.currentPage);
     if (captured) return persistTurn(captured);
@@ -14787,6 +14930,9 @@ async function recordActionFormSubmission(
     actionBefore,
     stateBefore,
     handoffStateBefore: runtimeHandoffState(conversation.status),
+    semanticInterpretation: null,
+    semanticShadowEnabled: false,
+    semanticShadowReason: null,
   };
   if (conversation.actionState?.actionId === actionId && sourcePage) conversation.actionState.sourcePage = sourcePage;
   const result = await submitActionForm(business, conversation, actionId, values);
@@ -17969,9 +18115,9 @@ app.get("/api/v1/admin/businesses/:businessId/conversations/:conversationId/deci
   if (!conversation.rowCount) throw httpError(404, "Conversation not found");
   try {
     const result = await pool.query<Record<string, unknown>>(
-      `select id, created_at, metadata
+      `select id, created_at, event_type, metadata
        from conversation_events
-       where business_id = $1 and conversation_id = $2 and event_type = 'CONVERSATION_DECISION_TRACE'
+       where business_id = $1 and conversation_id = $2 and event_type in ('CONVERSATION_DECISION_TRACE', 'SEMANTIC_INTERPRETATION_SHADOW')
        order by created_at desc
        limit 200`,
       [businessId, conversationId],
@@ -17982,12 +18128,94 @@ app.get("/api/v1/admin/businesses/:businessId/conversations/:conversationId/deci
       traces: result.rows.map((row) => ({
         id: String(row.id),
         createdAt: toIso(row.created_at),
+        eventType: String(row.event_type ?? "CONVERSATION_DECISION_TRACE"),
         trace: asRecord(row.metadata),
       })),
     };
   } catch (error) {
     if (!isMissingDatabaseTable(error)) throw error;
     return { businessId, conversationId, traces: [] };
+  }
+});
+
+app.get("/api/v1/admin/semantic-interpretation/metrics", async (request) => {
+  await requireSuperAdmin(request);
+  if (!pool) throw httpError(503, "Semantic interpretation metrics require PostgreSQL storage");
+  const query = (request.query as Record<string, unknown> | undefined) ?? {};
+  const requestedHours = Number(query.hours ?? 24);
+  const hours = Math.max(1, Math.min(720, Number.isFinite(requestedHours) ? Math.floor(requestedHours) : 24));
+  const businessId = optionalString(query.businessId, 80);
+  const organizationId = optionalString(query.organizationId, 80);
+  const values: unknown[] = [hours];
+  const conditions = [
+    "ce.event_type = 'SEMANTIC_INTERPRETATION_SHADOW'",
+    "ce.created_at >= now() - ($1::double precision * interval '1 hour')",
+  ];
+  if (businessId) {
+    values.push(businessId);
+    conditions.push(`ce.business_id = $${values.length}`);
+  }
+  if (organizationId) {
+    values.push(organizationId);
+    conditions.push(`b.organization_id = $${values.length}`);
+  }
+  try {
+    const result = await pool.query<{ semantic_outcome: string | null; method: string | null; intent: string | null; count: string }>(
+      `select metadata->>'semantic_outcome' as semantic_outcome,
+              metadata->>'method' as method,
+              coalesce(metadata->'interpretation'->>'intent', 'unknown') as intent,
+              count(*)::text as count
+       from conversation_events ce
+       left join businesses b on b.id = ce.business_id
+       where ${conditions.join(" and ")}
+       group by metadata->>'semantic_outcome', metadata->>'method', metadata->'interpretation'->>'intent'
+       order by count(*) desc`,
+      values,
+    );
+    const outcomeCounts: Partial<Record<SemanticShadowOutcome, number>> = {};
+    const methodCounts: Record<string, number> = {};
+    const intentCounts: Record<string, number> = {};
+    const intentOutcomeCounts: Record<string, Partial<Record<SemanticShadowOutcome, number>>> = {};
+    for (const row of result.rows) {
+      const count = Math.max(0, Number(row.count) || 0);
+      const outcome: SemanticShadowOutcome = row.semantic_outcome === "improvement"
+        || row.semantic_outcome === "neutral"
+        || row.semantic_outcome === "regression"
+        || row.semantic_outcome === "unresolved"
+        ? row.semantic_outcome
+        : "unresolved";
+      outcomeCounts[outcome] = (outcomeCounts[outcome] ?? 0) + count;
+      const method = row.method?.trim() || "unknown";
+      const intent = row.intent?.trim() || "unknown";
+      methodCounts[method] = (methodCounts[method] ?? 0) + count;
+      intentCounts[intent] = (intentCounts[intent] ?? 0) + count;
+      intentOutcomeCounts[intent] ??= {};
+      intentOutcomeCounts[intent][outcome] = (intentOutcomeCounts[intent][outcome] ?? 0) + count;
+    }
+    return {
+      windowHours: hours,
+      filters: { businessId: businessId ?? null, organizationId: organizationId ?? null },
+      summary: summarizeSemanticShadowCounts(outcomeCounts),
+      byOutcome: outcomeCounts,
+      byMethod: methodCounts,
+      byIntent: intentCounts,
+      intentBreakdown: summarizeSemanticShadowByIntent(intentOutcomeCounts),
+      generatedAt: new Date().toISOString(),
+    };
+  } catch (error) {
+    if (isMissingDatabaseTable(error)) {
+      return {
+        windowHours: hours,
+        filters: { businessId: businessId ?? null, organizationId: organizationId ?? null },
+        summary: summarizeSemanticShadowCounts({}),
+        byOutcome: {},
+        byMethod: {},
+        byIntent: {},
+        intentBreakdown: {},
+        generatedAt: new Date().toISOString(),
+      };
+    }
+    throw error;
   }
 });
 

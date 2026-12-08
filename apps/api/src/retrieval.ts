@@ -45,7 +45,14 @@ export function classifyQuestionIntent(question: string): RetrievalIntent {
   if (/\b(calendars?|google calendar|meetings?|events?|schedule around|sync|synchroni[sz])\b/.test(value)) return "calendar";
   if (/\b(voice|speak|speaking|spoken|talk|audio|transcri|dictat|hands[- ]?free)\b/.test(value)) return "voice";
   if (/\b(remind|reminder|reminders|nudge|nudges|recap|recaps|notification|notifications|alert|alerts|follow[- ]?up)\b/.test(value)) return "reminders";
-  if (/\b(price|pricing|cost|rate|rates|how much|fee|fees|budget|quote|quotation|plan|plans|subscription)\b/.test(value)) return "pricing";
+  // Include natural usage-based pricing language. Visitors often ask for the
+  // amount rather than using the word "pricing" (for example, "what's the
+  // charge per hour?" or "what is the hourly rate?"). Those variants must
+  // still reach the canonical pricing resolver instead of the generic RAG
+  // fallback, where the exact pricing evidence can be lost.
+  if (/\b(price|pricing|cost|rate|rates|charge|charges|charged|hourly|monthly|annual|how much|fee|fees|budget|quote|quotation|plan|plans|subscription)\b/.test(value)
+    || /\bper\s+(?:minute|hour|day|week|month|year|user|seat)\b/.test(value)
+    || /\bfree\s+(?:forever|trial|plan|minutes?)\b/.test(value)) return "pricing";
   if (/\b(compare|comparison|difference|versus|vs\.?|cheapest|lowest|most affordable)\b/.test(value)
     && /\b(plan|plans|tier|tiers|package|packages|core|growth|complete)\b/.test(value)) return "pricing";
   if (/\b(automate|automation|features?|capabilities|solutions?|products?)\b/.test(value)) return "services";

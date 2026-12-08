@@ -16,6 +16,7 @@
     "retrieval:certify": "node --import tsx src/retrieval-certification.ts",
     "action-routing:certify": "node --import tsx src/action-routing-certification.ts",
     "workflow-generation:certify": "node --import tsx test/workflow-generation-certification.ts",
+    "semantic:certify": "node --import tsx src/semantic-interpretation-certification.ts",
     "crawler:certify": "node --import tsx src/crawler-certification.ts",
     "certification:pyramid": "node --import tsx src/certification-pyramid.ts",
     "benchmark:cross-site": "node --import tsx src/cross-site-benchmark.ts",

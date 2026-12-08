@@ -80,6 +80,18 @@ function joinPlans(plans: DeterministicPricingPlan[]): string {
   return `${rendered.slice(0, -1).join(", ")}, and ${rendered.at(-1)}`;
 }
 
+function requestedPricingPeriod(question: string): string | null {
+  const value = question.toLowerCase();
+  const explicit = /\b(?:per|each)\s+(minute|min|hour|hr|day|week|month|mo|year|yr|user|seat)\b/.exec(value)?.[1]
+    ?? /\b(?:minute|minutely|hour|hourly|day|daily|week|weekly|month|monthly|year|yearly|annual|user|seat)\b/.exec(value)?.[1];
+  if (!explicit) return null;
+  if (/^min/.test(explicit)) return "minute";
+  if (/^hr|^hour/.test(explicit)) return "hour";
+  if (/^mo|^month/.test(explicit)) return "month";
+  if (/^yr|^year|^annual/.test(explicit)) return "year";
+  return explicit;
+}
+
 /**
  * Render verified pricing facts without allowing raw fact labels to become
  * customer-facing prose. The caller remains responsible for supplying only
@@ -109,9 +121,16 @@ export function renderDeterministicPricingAnswer(
   if (!lowest) return null;
 
   const requestedPlan = plans.find((plan) => plan.name.length > 1 && question.toLowerCase().includes(plan.name.toLowerCase()));
+  const requestedPeriod = requestedPricingPeriod(question);
+  const periodPlans = requestedPeriod
+    ? plans.filter((plan) => new RegExp(`/(?:${requestedPeriod})\\b`, "i").test(plan.price))
+    : [];
+  const requestedPeriodPlan = periodPlans.length === 1 ? periodPlans[0] : null;
   const asksForLowest = /\b(?:cheapest|lowest(?:-priced)?|least expensive|most affordable)\b/i.test(question);
   const answer = requestedPlan
     ? `${requestedPlan.name} costs ${requestedPlan.price}.`
+    : requestedPeriodPlan
+      ? `The ${requestedPeriodPlan.name} plan is ${requestedPeriodPlan.price}.`
     : plans.length >= 2 && !asksForLowest
       ? `${businessName} has ${plans.length === 3 ? "three" : plans.length} plans: ${joinPlans(plans)}.`
       : `${businessName} starts at ${lowest.price.formatted}.`;

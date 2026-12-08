@@ -37,3 +37,21 @@ test("HuddleMate pricing renders free allowance, hourly usage, and contact sales
   ], "what are your plans?");
   assert.equal(result?.answer, "HuddleMate has three plans: Free at $0 · 5 free minutes per hour, Standard at $9.99/hour, and Enterprise at Contact sales.");
 });
+
+test("broad HuddleMate pricing questions return the complete plan summary", () => {
+  const result = renderDeterministicPricingAnswer("HuddleMate", [
+    { subject: "Free", valueText: "$0 · 5 free minutes per hour", value: { amount: 0, allowance: "5 free minutes per hour" } },
+    { subject: "Standard", valueText: "$9.99/hour" },
+    { subject: "Enterprise", valueText: "Contact sales", value: { type: "contact_sales" } },
+  ], "what's the pricing");
+  assert.equal(result?.answer, "HuddleMate has three plans: Free at $0 · 5 free minutes per hour, Standard at $9.99/hour, and Enterprise at Contact sales.");
+});
+
+test("hourly HuddleMate questions return the hourly plan directly", () => {
+  const result = renderDeterministicPricingAnswer("HuddleMate", [
+    { subject: "Free", valueText: "$0 · 5 free minutes per hour", value: { amount: 0, allowance: "5 free minutes per hour" } },
+    { subject: "Standard", valueText: "$9.99/hour" },
+    { subject: "Enterprise", valueText: "Contact sales", value: { type: "contact_sales" } },
+  ], "what's the charge per hour");
+  assert.equal(result?.answer, "The Standard plan is $9.99/hour.");
+});

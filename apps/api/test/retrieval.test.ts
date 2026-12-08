@@ -23,6 +23,24 @@ test("classifies business service questions as services intent", () => {
   assert.equal(classifyQuestionIntent("I have a software engineering interview tomorrow. Can this help me?"), "services");
   assert.equal(classifyQuestionIntent("What are your cancellation policy terms?"), "policy");
   assert.equal(classifyQuestionIntent("Compare Core, Growth, and Complete."), "pricing");
+  for (const question of [
+    "How much does it cost?",
+    "What's the price?",
+    "What's the pricing?",
+    "How much per hour?",
+    "What's the charge per hour?",
+    "What's the hourly rate?",
+    "What's the rate per hour?",
+    "What do you charge?",
+    "What's the cost per minute?",
+    "What's the usage cost?",
+    "Is there a paid plan?",
+    "What's the Standard price?",
+    "What's the Enterprise price?",
+    "Is it free forever?",
+  ]) {
+    assert.equal(classifyQuestionIntent(question), "pricing", question);
+  }
   assert.equal(classifyQuestionIntent("What permissions does PlanCraftAI use?"), "permissions");
   assert.equal(classifyQuestionIntent("Does PlanCraftAI work with calendars?"), "calendar");
   assert.equal(classifyQuestionIntent("Does PlanCraftAI support reminders?"), "reminders");
