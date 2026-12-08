@@ -158,6 +158,7 @@ interface TestRetrievalCandidate {
   fusionScore: number;
   evidenceScore: number;
   sourceType: string;
+  pricingTrust?: "first_party_pricing" | "first_party_product" | "owner_document" | "comparison" | "affiliate" | "other";
   sourceBoost: number;
   rerankScore: number | null;
   selected: boolean;
@@ -170,7 +171,7 @@ interface TestRetrievalAudit {
   index: { totalChunks: number; embeddedChunks: number; lexicalCandidates: number; vectorCandidates: number; fusedCandidates: number; mode: string };
   rerank: { formula: string; selectedCount: number; latencyMs: number };
   answerability?: { score: number; threshold: number; reason: string };
-  pricing?: { extractedCandidates: number; canonicalVerifiedFacts: number; candidateValues: Array<{ subject: string; valueText: string; source: string }> };
+  pricing?: { extractedCandidates: number; canonicalVerifiedFacts: number; testMode?: boolean; candidateValues: Array<{ subject: string; valueText: string; source: string }> };
   lossPoint: { code: string; label: string; detail: string };
   candidates: TestRetrievalCandidate[];
 }
@@ -330,7 +331,9 @@ const sessionHasCompletedAction = computed(() => props.test.messages.some((messa
 const latestTestRetrieval = computed(() => [...props.test.messages].reverse().find((message) => message.role === "assistant" && message.retrieval)?.retrieval ?? null);
 const latestRetrievalAudit = computed(() => latestTestRetrieval.value?.retrievalAudit ?? null);
 const retrievalAuditHealthy = computed(() => latestRetrievalAudit.value?.lossPoint.code === "none");
+const latestRetrievalWinner = computed(() => latestRetrievalAudit.value?.candidates.find((candidate) => candidate.rerankRank === 1) ?? latestRetrievalAudit.value?.candidates.find((candidate) => candidate.selected) ?? latestRetrievalAudit.value?.candidates[0] ?? null);
 const testCompleted = computed(() => props.agentTested || props.test.messages.some((message) => message.role === "user" && message.content.trim()));
+const testNeedsVerification = computed(() => !isLive.value && props.ownershipStatus !== "verified");
 const openKnowledgeGaps = computed(() => props.knowledgeGaps.filter((gap) => gap.status === "open"));
 const knowledgeLastUpdated = computed(() => {
   const dates = (props.knowledge?.sources ?? []).map((source) => Date.parse(source.lastCrawledAt)).filter((value) => Number.isFinite(value));
@@ -664,6 +667,10 @@ function quickActionStatusLabel(action: QuickAction): string {
 
 function handleGoLive(): void {
   if (!testCompleted.value) return;
+  if (testNeedsVerification.value) {
+    selectTab("install");
+    return;
+  }
   if (quickActionPublishIssues.value.length) {
     selectTab("quick-actions");
     return;
@@ -1009,16 +1016,19 @@ function openLiveWebsite(): void {
       <article class="test-conversation panel">
         <div class="test-conversation-header"><div><p class="section-kicker">Production conversation</p><h3>Test what customers will experience</h3><p>Use the same widget shell to check answers, actions, forms, and handoff.</p></div><span v-if="test.conversationId" class="conversation-status">Conversation active</span></div>
         <WidgetPreview :assistant-name="agentDraft.assistantName" :welcome-message="agentDraft.welcomeMessage" :business-name="businessName" :website-url="websiteUrl" :widget-color="safeWidgetColor" :widget-theme="agentDraft.widgetTheme" :widget-position="agentDraft.widgetPosition" :widget-default-mode="agentDraft.widgetDefaultMode" :widget-allow-expand="agentDraft.widgetAllowExpand" :quick-actions="agentDraft.widgetQuickActions" :show-lead-capture="agentDraft.showLeadCapture" :require-lead-consent="agentDraft.requireLeadConsent" :privacy-notice-url="agentDraft.privacyNoticeUrl" :show-ai-disclosure="agentDraft.showAiDisclosure" :citation-visibility="agentDraft.citationVisibility" :tone="agentDraft.tone" :fallback-behavior="agentDraft.fallbackBehavior" :human-handoff-enabled="agentDraft.humanHandoffEnabled" :widget-logo-url="logoPreview || agentDraft.widgetLogoUrl" :state="testWidgetState" :show-scenario-selector="false" :mode="previewMode" @change-mode="previewMode = $event" @ask="ask" @submit-action="submitPreviewAction" />
-        <section v-if="latestRetrievalAudit" class="retrieval-audit-card" aria-label="Retrieval audit">
-          <div class="retrieval-audit-heading"><div><p class="section-kicker">Owner-only retrieval audit</p><h4>Where did this answer lose the evidence?</h4></div><span :class="['retrieval-audit-status', retrievalAuditHealthy ? 'healthy' : 'attention']">{{ retrievalAuditHealthy ? 'Context survived' : latestRetrievalAudit.lossPoint.label }}</span></div>
+      </article>
+      <aside class="test-side-column">
+        <section v-if="latestRetrievalAudit" class="retrieval-audit-card panel" aria-label="Retrieval audit">
+          <div class="retrieval-audit-heading"><div><p class="section-kicker">Test-mode retrieval audit</p><h4>Trace the answer evidence</h4><p class="retrieval-audit-intro">Test mode can use crawled website pricing before verification. Publishing still enforces ownership checks.</p></div><span :class="['retrieval-audit-status', retrievalAuditHealthy ? 'healthy' : 'attention']">{{ latestRetrievalAudit.pricing?.testMode ? 'Test mode · answer allowed' : retrievalAuditHealthy ? 'Context survived' : latestRetrievalAudit.lossPoint.label }}</span></div>
           <div class="retrieval-audit-metrics"><div><strong>{{ latestRetrievalAudit.index.vectorCandidates }}</strong><span>vector hits</span></div><div><strong>{{ latestRetrievalAudit.index.lexicalCandidates }}</strong><span>full-text hits</span></div><div><strong>{{ latestRetrievalAudit.index.fusedCandidates }}</strong><span>fused</span></div><div><strong>{{ latestRetrievalAudit.rerank.selectedCount }}</strong><span>after rerank</span></div></div>
           <div class="retrieval-audit-query"><span>Intent · {{ latestRetrievalAudit.query.intent }}</span><code>{{ latestRetrievalAudit.query.normalized }}</code><small>Expanded: {{ latestRetrievalAudit.query.expanded }}</small></div>
-          <div class="retrieval-audit-loss"><strong>{{ latestRetrievalAudit.lossPoint.label }}</strong><p>{{ latestRetrievalAudit.lossPoint.detail }}</p><small>Mode: {{ latestRetrievalAudit.index.mode }} · {{ latestRetrievalAudit.index.embeddedChunks }}/{{ latestRetrievalAudit.index.totalChunks }} chunks embedded</small></div>
-          <div v-if="latestRetrievalAudit.pricing" class="retrieval-audit-pricing"><strong>Pricing gate</strong><span>{{ latestRetrievalAudit.pricing.extractedCandidates }} extracted value{{ latestRetrievalAudit.pricing.extractedCandidates === 1 ? '' : 's' }} · {{ latestRetrievalAudit.pricing.canonicalVerifiedFacts }} verified canonical fact{{ latestRetrievalAudit.pricing.canonicalVerifiedFacts === 1 ? '' : 's' }}</span><small v-if="latestRetrievalAudit.pricing.candidateValues.length">{{ latestRetrievalAudit.pricing.candidateValues.map((candidate) => `${candidate.subject}: ${candidate.valueText}`).join(' · ') }}</small></div>
-          <details class="retrieval-audit-details"><summary>Show returned chunks and rerank scores</summary><div class="retrieval-audit-formula">{{ latestRetrievalAudit.rerank.formula }}</div><article v-for="candidate in latestRetrievalAudit.candidates" :key="candidate.chunkId" :class="['retrieval-candidate', { selected: candidate.selected }]" ><div class="retrieval-candidate-topline"><strong>#{{ candidate.rank }} → {{ candidate.rerankRank ? `#${candidate.rerankRank}` : 'dropped' }}</strong><span>{{ candidate.sourceType }} · {{ candidate.source }}</span><em v-if="candidate.rejectionReason">{{ candidate.rejectionReason }}</em></div><p>{{ candidate.contentPreview }}</p><small>lex {{ candidate.lexicalScore === null ? '—' : candidate.lexicalScore.toFixed(3) }} · vec {{ candidate.vectorScore === null ? '—' : candidate.vectorScore.toFixed(3) }} · fusion {{ candidate.fusionScore.toFixed(3) }} · rerank {{ candidate.rerankScore === null ? '—' : candidate.rerankScore.toFixed(3) }} · evidence {{ candidate.evidenceScore.toFixed(3) }}</small></article></details>
+          <div :class="['retrieval-audit-loss', { 'test-mode': latestRetrievalAudit.pricing?.testMode }]" ><strong>{{ latestRetrievalAudit.lossPoint.label }}</strong><p>{{ latestRetrievalAudit.lossPoint.detail }}</p><small>Mode: {{ latestRetrievalAudit.index.mode }} · {{ latestRetrievalAudit.index.embeddedChunks }}/{{ latestRetrievalAudit.index.totalChunks }} chunks embedded</small></div>
+          <div v-if="latestRetrievalAudit.pricing" class="retrieval-audit-pricing"><strong>Pricing evidence</strong><span>{{ latestRetrievalAudit.pricing.extractedCandidates }} extracted value{{ latestRetrievalAudit.pricing.extractedCandidates === 1 ? '' : 's' }} · {{ latestRetrievalAudit.pricing.canonicalVerifiedFacts }} verified canonical fact{{ latestRetrievalAudit.pricing.canonicalVerifiedFacts === 1 ? '' : 's' }}</span><small v-if="latestRetrievalAudit.pricing.candidateValues.length">{{ latestRetrievalAudit.pricing.candidateValues.map((candidate) => `${candidate.subject}: ${candidate.valueText}`).join(' · ') }}</small></div>
+          <div v-if="latestRetrievalWinner" class="retrieval-audit-winner"><div><strong>Winning chunk</strong><span>#{{ latestRetrievalWinner.rank }} → #{{ latestRetrievalWinner.rerankRank ?? '—' }} · {{ latestRetrievalWinner.sourceType }}</span></div><p>{{ latestRetrievalWinner.contentPreview }}</p></div>
+          <details class="retrieval-audit-details"><summary>Show all returned chunks, trust class, and rerank scores</summary><div class="retrieval-audit-formula">{{ latestRetrievalAudit.rerank.formula }}</div><article v-for="candidate in latestRetrievalAudit.candidates" :key="candidate.chunkId" :class="['retrieval-candidate', { selected: candidate.selected }]" ><div class="retrieval-candidate-topline"><strong>#{{ candidate.rank }} → {{ candidate.rerankRank ? `#${candidate.rerankRank}` : 'dropped' }}</strong><span>{{ candidate.sourceType }} · {{ candidate.source }}</span><em v-if="candidate.pricingTrust">{{ candidate.pricingTrust }}</em><em v-if="candidate.rejectionReason">{{ candidate.rejectionReason }}</em></div><p>{{ candidate.contentPreview }}</p><small>lex {{ candidate.lexicalScore === null ? '—' : candidate.lexicalScore.toFixed(3) }} · vec {{ candidate.vectorScore === null ? '—' : candidate.vectorScore.toFixed(3) }} · fusion {{ candidate.fusionScore.toFixed(3) }} · rerank {{ candidate.rerankScore === null ? '—' : candidate.rerankScore.toFixed(3) }} · evidence {{ candidate.evidenceScore.toFixed(3) }}</small></article></details>
         </section>
-      </article>
-      <aside class="test-owner-panel panel"><div class="agent-section-heading"><div><p class="section-kicker">Owner checks</p><h3>What to verify</h3></div></div><div class="owner-check-list"><div><span :class="statusClass(sessionHasGroundedAnswer)">✓</span><span><strong>Grounded answers</strong><small>{{ sessionHasGroundedAnswer ? 'Grounded in business knowledge' : 'Ask a knowledge question' }}</small></span></div><div><span :class="statusClass(sessionSourceCount > 0)">✓</span><span><strong>Sources</strong><small>{{ sessionSourceCount ? `${sessionSourceCount} source${sessionSourceCount === 1 ? '' : 's'}` : 'Sources appear with grounded answers' }}</small></span></div><div><span :class="statusClass(sessionHasAction)">✓</span><span><strong>Action flows</strong><small>{{ sessionHasAction ? 'Action flow is running in the conversation' : 'Try a quick action or ask for help' }}</small></span></div><div><span :class="statusClass(sessionHasCompletedAction)">✓</span><span><strong>Completion</strong><small>{{ sessionHasCompletedAction ? 'Test lead captured' : 'Submit the conversational form to verify' }}</small></span></div></div><div v-if="sessionHasCompletedAction" class="test-success"><strong>✓ Test lead captured</strong><button class="text-button" type="button" @click="emit('view-leads')">View in Leads →</button></div><div class="test-decision"><strong>{{ testCompleted ? 'Ready for the next step.' : 'Test a representative customer question.' }}</strong><p v-if="!testCompleted">Ask at least one question to unlock the go-live path.</p><p v-else-if="!isLive">Publish when the experience looks right.</p><p v-else>Your AI front desk is live.</p><div class="test-decision-actions"><Button variant="primary" size="small" :disabled="!testCompleted" @click="handleGoLive">{{ isLive ? 'View dashboard' : 'Go live' }} →</Button><Button variant="secondary" size="small" @click="emit('open-knowledge')">{{ openKnowledgeGaps.length ? 'Review answer gaps' : 'Improve knowledge' }}</Button><Button v-if="openKnowledgeGaps.length" variant="secondary" size="small" @click="emit('open-knowledge')">Add knowledge</Button></div></div><p class="test-owner-note">Internal details stay summarized here. Visitors only see the conversation.</p></aside>
+        <section class="test-owner-panel panel"><div class="agent-section-heading"><div><p class="section-kicker">Owner checks</p><h3>What to verify</h3></div></div><div class="owner-check-list"><div><span :class="statusClass(sessionHasGroundedAnswer)">✓</span><span><strong>Grounded answers</strong><small>{{ sessionHasGroundedAnswer ? (latestRetrievalAudit?.pricing?.testMode ? 'Grounded in crawled website evidence (test mode)' : 'Grounded in business knowledge') : 'Ask a knowledge question' }}</small></span></div><div><span :class="statusClass(sessionSourceCount > 0)">✓</span><span><strong>Sources</strong><small>{{ sessionSourceCount ? `${sessionSourceCount} source${sessionSourceCount === 1 ? '' : 's'}` : 'Sources appear with grounded answers' }}</small></span></div><div><span :class="statusClass(sessionHasAction)">✓</span><span><strong>Action flows</strong><small>{{ sessionHasAction ? 'Action flow is running in the conversation' : 'Try a quick action or ask for help' }}</small></span></div><div><span :class="statusClass(sessionHasCompletedAction)">✓</span><span><strong>Completion</strong><small>{{ sessionHasCompletedAction ? 'Test lead captured' : 'Submit the conversational form to verify' }}</small></span></div></div><div v-if="sessionHasCompletedAction" class="test-success"><strong>✓ Test lead captured</strong><button class="text-button" type="button" @click="emit('view-leads')">View in Leads →</button></div><div class="test-decision"><strong>{{ testCompleted ? (testNeedsVerification ? 'Needs verification before going live.' : 'Ready for the next step.') : 'Test a representative customer question.' }}</strong><p v-if="!testCompleted">Ask at least one question to unlock the go-live path.</p><p v-else-if="testNeedsVerification">Pricing evidence is available in Test, but website ownership must be verified before customer answers can go live.</p><p v-else-if="!isLive">Publish when the experience looks right.</p><p v-else>Your AI front desk is live.</p><div class="test-decision-actions"><Button v-if="testNeedsVerification" variant="primary" size="small" :disabled="!testCompleted" @click="selectTab('install')">Verify website →</Button><Button v-else variant="primary" size="small" :disabled="!testCompleted" @click="handleGoLive">{{ isLive ? 'View dashboard' : 'Go live' }} →</Button><Button variant="secondary" size="small" @click="emit('open-knowledge')">{{ openKnowledgeGaps.length ? 'Review answer gaps' : 'Improve knowledge' }}</Button><Button v-if="openKnowledgeGaps.length" variant="secondary" size="small" @click="emit('open-knowledge')">Add knowledge</Button></div></div><p class="test-owner-note">Internal details stay summarized here. Visitors only see the conversation.</p></section>
+      </aside>
     </div>
 
     <div v-else class="install-experience">
@@ -1207,7 +1217,8 @@ function openLiveWebsite(): void {
 .empty-actions p { margin: 0 0 6px; color: var(--agent-muted); font-size: 12px; }
 .action-preview-card { width: min(100%, 360px); margin: 50px auto 0; padding: 18px; }
 .action-preview-card .preview-action-button { margin-top: 10px; cursor: default; }
-.agent-test-layout { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(280px, .75fr); gap: 22px; align-items: start; }
+.agent-test-layout { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(320px, .75fr); gap: 22px; align-items: start; }
+.test-side-column { display: grid; gap: 16px; align-self: start; position: sticky; top: 16px; max-height: calc(100vh - 32px); overflow: auto; padding-right: 3px; }
 .agent-capabilities-layout { display: grid; max-width: 980px; gap: 16px; }
 .agent-capabilities-intro, .agent-capabilities-note { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; padding: 22px; }
 .agent-capabilities-intro h3, .agent-capabilities-note h3 { margin: 0; color: var(--agent-ink); font-size: 18px; letter-spacing: -.025em; }
@@ -1274,13 +1285,14 @@ function openLiveWebsite(): void {
 .test-decision > p { margin: 5px 0 0; color: var(--agent-muted); font-size: 11px; line-height: 1.45; }
 .test-decision-actions { margin-top: 14px; }
 .test-conversation, .test-owner-panel { padding: 22px; }
-.retrieval-audit-card { display: grid; gap: 12px; margin-top: 18px; padding: 16px; border: 1px solid #d9e4f3; border-radius: 13px; background: linear-gradient(145deg, #f8fbff, #fff); }
+.retrieval-audit-card { display: grid; gap: 12px; padding: 17px; border: 1px solid #d9e4f3; border-radius: 13px; background: linear-gradient(145deg, #f8fbff, #fff); }
 .retrieval-audit-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .retrieval-audit-heading h4 { margin: 0; color: var(--agent-ink); font-size: 14px; }
+.retrieval-audit-intro { margin: 6px 0 0; color: var(--agent-muted); font-size: 10px; line-height: 1.4; }
 .retrieval-audit-status { max-width: 48%; padding: 5px 8px; border-radius: 999px; font-size: 10px; font-weight: 800; line-height: 1.25; text-align: right; }
 .retrieval-audit-status.healthy { color: #08785d; background: #e7f8f1; }
 .retrieval-audit-status.attention { color: #8a5d0a; background: #fff2d6; }
-.retrieval-audit-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 7px; }
+.retrieval-audit-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
 .retrieval-audit-metrics > div { min-width: 0; padding: 9px; border: 1px solid #e1e8f2; border-radius: 9px; background: #fff; }
 .retrieval-audit-metrics strong, .retrieval-audit-metrics span { display: block; }
 .retrieval-audit-metrics strong { color: var(--agent-ink); font-size: 16px; }
@@ -1289,9 +1301,16 @@ function openLiveWebsite(): void {
 .retrieval-audit-query span, .retrieval-audit-query small, .retrieval-audit-loss small, .retrieval-audit-pricing span, .retrieval-audit-pricing small { color: var(--agent-muted); font-size: 10px; line-height: 1.35; }
 .retrieval-audit-query code { overflow-wrap: anywhere; color: #244b83; font-size: 11px; }
 .retrieval-audit-loss { border: 1px solid #f0d8a7; background: #fff9ed; }
+.retrieval-audit-loss.test-mode { border-color: #b9e8d9; background: #edfaf5; }
 .retrieval-audit-loss strong, .retrieval-audit-pricing strong { color: var(--agent-ink); font-size: 11px; }
 .retrieval-audit-loss p { margin: 0; color: #6f5b35; font-size: 11px; line-height: 1.4; }
+.retrieval-audit-loss.test-mode p { color: #28654f; }
 .retrieval-audit-pricing { border: 1px solid #cfe5db; background: #f1fbf7; }
+.retrieval-audit-winner { display: grid; gap: 6px; padding: 10px; border: 1px solid #b8d0f5; border-radius: 9px; background: #f5f9ff; }
+.retrieval-audit-winner > div { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
+.retrieval-audit-winner strong { color: var(--agent-ink); font-size: 11px; }
+.retrieval-audit-winner span { color: var(--agent-muted); font-size: 9px; text-align: right; }
+.retrieval-audit-winner p { margin: 0; color: #3b4d68; font-size: 10px; line-height: 1.4; }
 .retrieval-audit-details { border-top: 1px solid #e1e8f2; padding-top: 10px; }
 .retrieval-audit-details summary { cursor: pointer; color: #2168d8; font-size: 11px; font-weight: 800; }
 .retrieval-audit-formula { margin: 9px 0; color: var(--agent-muted); font-size: 10px; line-height: 1.35; }
@@ -1375,5 +1394,6 @@ function openLiveWebsite(): void {
 @media (max-width: 900px) { .agent-config-layout, .agent-test-layout { grid-template-columns: 1fr; } .preview-sticky { position: static; } .agent-settings-panel, .agent-form-panel, .agent-preview-column { display: block; width: 100%; } .agent-preview-column { order: 0; } .install-step-grid { grid-template-columns: 1fr; } }
 @media (max-width: 900px) { .agent-behavior-settings, .agent-behavior-preview { display: none; } .agent-behavior-settings.behavior-pane-active, .agent-behavior-preview.behavior-pane-active { display: block; } }
 @media (max-width: 640px) { .install-support { display: block; } .install-support-actions { justify-content: flex-start; margin-top: 16px; } .install-support-drawer { padding: 24px 18px; } }
+@media (max-width: 900px) { .test-side-column { position: static; max-height: none; overflow: visible; padding-right: 0; } }
 @media (max-width: 640px) { .agent-header-row, .install-status-card, .agent-section-footer, .agent-live-banner, .agent-capabilities-intro, .agent-capabilities-note { display: block; } .agent-header-row { display: flex; align-items: stretch; flex-direction: column; } .agent-header-actions, .agent-live-actions { margin-top: 16px; } .agent-header-actions { width: 100%; } .agent-header-actions > button { flex: 1 1 0; } .agent-behavior-action-bar { align-items: stretch; flex-direction: column; gap: 11px; } .agent-behavior-save-state small { white-space: normal; } .agent-behavior-action-buttons { width: 100%; } .agent-behavior-action-buttons .ds-button { flex: 1; } .agent-defaults-context { align-items: flex-start; flex-wrap: wrap; } .agent-defaults-context .text-button { margin-left: 33px; } .behavior-preview-context { align-items: flex-start; } .behavior-preview-context small { display: none; } .field-grid, .agent-knowledge-metrics, .retrieval-audit-metrics { grid-template-columns: 1fr 1fr; } .agent-section { padding: 19px; } .quick-action-card { align-items: flex-start; } .quick-action-card-copy > span { white-space: normal; } .agent-journeys-heading { display: block; } .agent-journeys-heading .outline-button { margin-top: 14px; } .agent-journey-list { grid-template-columns: 1fr; } .test-conversation, .test-owner-panel { padding: 17px; } .install-status-list { margin-top: 15px; } .agent-capability-row { grid-template-columns: 28px minmax(0, 1fr) auto; } .agent-capability-row .capability-action { grid-column: 2 / -1; justify-self: start; padding-top: 0; } .agent-capabilities-note .outline-button { margin-top: 16px; } }
 </style>

@@ -381,6 +381,7 @@ interface TestRetrievalCandidate {
   fusionScore: number;
   evidenceScore: number;
   sourceType: string;
+  pricingTrust?: "first_party_pricing" | "first_party_product" | "owner_document" | "comparison" | "affiliate" | "other";
   sourceBoost: number;
   rerankScore: number | null;
   selected: boolean;
@@ -393,7 +394,7 @@ interface TestRetrievalAudit {
   index: { totalChunks: number; embeddedChunks: number; lexicalCandidates: number; vectorCandidates: number; fusedCandidates: number; mode: string };
   rerank: { formula: string; selectedCount: number; latencyMs: number };
   answerability?: { score: number; threshold: number; reason: string };
-  pricing?: { extractedCandidates: number; canonicalVerifiedFacts: number; candidateValues: Array<{ subject: string; valueText: string; source: string }> };
+  pricing?: { extractedCandidates: number; canonicalVerifiedFacts: number; testMode?: boolean; candidateValues: Array<{ subject: string; valueText: string; source: string }> };
   lossPoint: { code: string; label: string; detail: string };
   candidates: TestRetrievalCandidate[];
 }

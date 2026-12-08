@@ -5,9 +5,40 @@ export type PricingExtractionSource = {
   url: string;
   title: string;
   pageType: string;
+  contentType?: string;
   contentHash?: string | null;
   lastCrawledAt?: string | null;
 };
+
+export type PricingSourceTrust = "first_party_pricing" | "first_party_product" | "owner_document" | "comparison" | "affiliate" | "other";
+
+export const canonicalPricingSourceTrust = new Set<PricingSourceTrust>(["first_party_pricing", "first_party_product", "owner_document"]);
+
+export function pricingSourceTrust(source: Pick<PricingExtractionSource, "url" | "title" | "pageType" | "contentType">, businessWebsiteUrl: string): PricingSourceTrust {
+  const sourceText = `${source.url} ${source.title} ${source.pageType}`.toLowerCase();
+  if (source.contentType === "document" || source.pageType.toLowerCase() === "document" || source.url.toLowerCase().startsWith("document:")) return "owner_document";
+  if (/(?:affiliate|referral|commission|partner)/i.test(sourceText)) return "affiliate";
+  if (/(?:alternative|comparison|compare|versus|\bvs\b|competitor|why[\s-]?we[\s-]?win)/i.test(sourceText)) return "comparison";
+  let sourceUrl: URL;
+  let businessUrl: URL;
+  try {
+    sourceUrl = new URL(source.url);
+    businessUrl = new URL(businessWebsiteUrl);
+  } catch {
+    return "other";
+  }
+  const sourceHost = sourceUrl.hostname.replace(/^www\./i, "").toLowerCase();
+  const businessHost = businessUrl.hostname.replace(/^www\./i, "").toLowerCase();
+  if (!sourceHost || sourceHost !== businessHost) return "other";
+  const pathname = sourceUrl.pathname.replace(/\/+$/, "").toLowerCase() || "/";
+  if (["pricing", "plans", "tiers"].includes(source.pageType.toLowerCase()) || /^\/(?:pricing|prices?|plans?|tiers?)(?:\/|$)/.test(pathname)) return "first_party_pricing";
+  if (pathname === "/"
+    || ["homepage", "product", "service", "signup"].includes(source.pageType.toLowerCase())
+    || /^\/(?:features?|products?|how[-_ ]?it[-_ ]?works|signup|sign[-_]?up|register|onboarding)(?:\/|$)/.test(pathname)) {
+    return "first_party_product";
+  }
+  return "other";
+}
 
 export type PricingExtractionChunk = {
   sourceId: string;

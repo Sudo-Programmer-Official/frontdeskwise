@@ -1,6 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { extractWebsitePricingCandidates } from "../src/pricing-extraction.js";
+import { canonicalPricingSourceTrust, extractWebsitePricingCandidates, pricingSourceTrust } from "../src/pricing-extraction.js";
+
+test("pricing source trust keeps first-party pricing canonical and comparison pages evidence-only", () => {
+  const website = "https://huddlemate.ai";
+  assert.equal(pricingSourceTrust({ url: "https://huddlemate.ai/pricing", title: "HuddleMate Pricing", pageType: "pricing" }, website), "first_party_pricing");
+  assert.equal(pricingSourceTrust({ url: "https://huddlemate.ai/features", title: "HuddleMate Features", pageType: "product" }, website), "first_party_product");
+  assert.equal(pricingSourceTrust({ url: "https://huddlemate.ai/parakeet-ai-alternative", title: "HuddleMate vs Parakeet AI", pageType: "pricing" }, website), "comparison");
+  assert.equal(pricingSourceTrust({ url: "https://huddlemate.ai/affiliate", title: "HuddleMate Affiliate Program", pageType: "service" }, website), "affiliate");
+  assert.equal(pricingSourceTrust({ url: "https://docs.example.com/pricing.pdf", title: "Uploaded pricing", pageType: "document", contentType: "document" }, website), "owner_document");
+  assert.equal(canonicalPricingSourceTrust.has("comparison"), false);
+  assert.equal(canonicalPricingSourceTrust.has("first_party_pricing"), true);
+});
 
 test("extracts plan prices from crawled pricing chunks", () => {
   const candidates = extractWebsitePricingCandidates({

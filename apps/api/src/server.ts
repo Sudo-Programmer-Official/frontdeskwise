@@ -272,7 +272,7 @@ import { buildWorkflowContext } from "./workflow-context.js";
 import { tenantScopedActions, validateWorkflowTenantIsolation, workflowIsolationMessage, type WorkflowIsolationResult } from "./workflow-isolation.js";
 import { buildCanonicalBusinessModel, createBusinessContextSnapshot, type BusinessContextSnapshot } from "./business-context.js";
 import { preserveWorkflowGoal } from "./workflow-goal.js";
-import { extractWebsitePricingCandidates } from "./pricing-extraction.js";
+import { canonicalPricingSourceTrust, extractWebsitePricingCandidates, pricingSourceTrust, type PricingSourceTrust } from "./pricing-extraction.js";
 import { answerConversationAcknowledgement, answerConversationStateQuestion, classifyConversationalIntent, type ConversationStateSnapshot } from "./conversation-state.js";
 import { buildExecutiveAnalytics } from "./executive-analytics.js";
 import {
@@ -3089,10 +3089,13 @@ function websitePricingFactsForBusiness(
   // Internal reference businesses use the same deterministic promotion path
   // as an ownership-verified site. Public customer sites still need domain
   // verification before website evidence can become a critical VERIFIED fact.
+  // Secondary comparison and affiliate pages are intentionally excluded here:
+  // they remain retrievable evidence, but never become canonical pricing facts.
   const trustedWebsite = business.ownershipStatus === "verified" || business.isInternalDemo;
-  return extractWebsitePricingCandidates({
-    sources: sources
-      .filter((source) => source.contentType === "web_page")
+  const sourceById = new Map(sources.map((source) => [source.id, source]));
+  const pricingSources = sources.filter((source) => source.contentType === "web_page" || source.pageType.toLowerCase() === "document");
+  const extracted = extractWebsitePricingCandidates({
+    sources: pricingSources
       .map((source) => ({
         id: source.id,
         url: source.url,
@@ -3102,42 +3105,53 @@ function websitePricingFactsForBusiness(
         lastCrawledAt: source.lastCrawledAt,
       })),
     chunks: chunks
-      .filter((chunk) => sources.some((source) => source.id === chunk.sourceId && source.contentType === "web_page"))
+      .filter((chunk) => pricingSources.some((source) => source.id === chunk.sourceId))
       .map((chunk) => ({ sourceId: chunk.sourceId, content: chunk.content, metadata: chunk.metadata })),
-  }).map((candidate) => normalizeBusinessFact({
-    id: stableBusinessFactId([
+  });
+  const canonicalCandidates = extracted.filter((candidate) => {
+    const source = sourceById.get(candidate.sourceId);
+    return Boolean(source && canonicalPricingSourceTrust.has(pricingSourceTrust(source, business.websiteUrl)));
+  });
+  return canonicalCandidates.map((candidate) => {
+    const source = sourceById.get(candidate.sourceId);
+    const trust = source ? pricingSourceTrust(source, business.websiteUrl) : "other";
+    const trusted = trustedWebsite || trust === "owner_document";
+    return normalizeBusinessFact({
+      id: stableBusinessFactId([
       business.id,
       candidate.sourceId,
       candidate.subject.toLowerCase(),
       candidate.predicate,
       candidate.valueText.toLowerCase(),
       candidate.sourceHash ?? "unknown-source",
-    ].join("|")),
-    businessId: business.id,
-    kind: candidate.kind,
-    subject: candidate.subject,
-    predicate: candidate.predicate,
-    value: candidate.value,
-    valueText: candidate.valueText,
-    sourceType: "website",
-    authority: trustedWebsite ? "owner_verified" : "website",
-    sourceId: candidate.sourceId,
-    sourceUrl: candidate.sourceUrl,
-    sourceLabel: candidate.sourceLabel,
-    sourceHash: candidate.sourceHash,
-    extractedAt: new Date().toISOString(),
-    lastSeenAt: candidate.observedAt,
-    verificationStatus: trustedWebsite ? "VERIFIED" : "NEEDS_REVIEW",
-    confidence: candidate.confidence,
-    freshnessPolicy: "daily",
-    observedAt: candidate.observedAt,
-  }));
+      ].join("|")),
+      businessId: business.id,
+      kind: candidate.kind,
+      subject: candidate.subject,
+      predicate: candidate.predicate,
+      value: candidate.value,
+      valueText: candidate.valueText,
+      sourceType: trust === "owner_document" ? "document" : "website",
+      authority: trusted ? "owner_verified" : "website",
+      sourceId: candidate.sourceId,
+      sourceUrl: candidate.sourceUrl,
+      sourceLabel: candidate.sourceLabel,
+      sourceHash: candidate.sourceHash,
+      extractedAt: new Date().toISOString(),
+      lastSeenAt: candidate.observedAt,
+      verificationStatus: trusted ? "VERIFIED" : "NEEDS_REVIEW",
+      confidence: candidate.confidence,
+      freshnessPolicy: "daily",
+      observedAt: candidate.observedAt,
+    });
+  });
 }
 
 /**
- * Keep website-derived pricing facts in the structured Business Brain. The
- * source remains website evidence; only an owned/verified business is allowed
- * to promote those facts to owner_verified for critical pricing answers.
+ * Keep first-party website and owner-uploaded pricing facts in the structured
+ * Business Brain. Comparison and affiliate sources remain evidence-only; only
+ * owned/verified website evidence or an owner-uploaded document can promote a
+ * critical pricing fact.
  */
 async function syncWebsitePricingFacts(business: Business): Promise<void> {
   const previous = websitePricingSyncLocks.get(business.id) ?? Promise.resolve();
@@ -3155,7 +3169,7 @@ async function syncWebsitePricingFacts(business: Business): Promise<void> {
 }
 
 async function syncWebsitePricingFactsUnlocked(business: Business): Promise<void> {
-  const existing = business.facts.filter((fact) => fact.sourceType === "website" && fact.kind === "pricing");
+  const existing = business.facts.filter((fact) => (fact.sourceType === "website" || fact.sourceType === "document") && fact.kind === "pricing");
   const next = websitePricingFactsForBusiness(business);
   const sourceKey = (fact: BusinessFact): string => [
     // Website source rows are rebuilt on each crawl. Prefer the content hash
@@ -3188,7 +3202,7 @@ async function syncWebsitePricingFactsUnlocked(business: Business): Promise<void
       : fact;
   }).filter((fact): fact is BusinessFact => Boolean(fact));
 
-  business.facts = business.facts.filter((fact) => !(fact.sourceType === "website" && fact.kind === "pricing"));
+  business.facts = business.facts.filter((fact) => !((fact.sourceType === "website" || fact.sourceType === "document") && fact.kind === "pricing"));
   business.facts.push(...updatedExisting, ...normalizedNext);
   if (!pool) {
     await syncBusinessQnaStatuses(business);
@@ -8861,6 +8875,7 @@ type RetrievalCandidateDiagnostic = {
   fusionScore: number;
   evidenceScore: number;
   sourceType: string;
+  pricingTrust?: PricingSourceTrust;
   sourceBoost: number;
   rerankScore: number | null;
   selected: boolean;
@@ -8895,6 +8910,7 @@ type RetrievalAudit = {
   pricing?: {
     extractedCandidates: number;
     canonicalVerifiedFacts: number;
+    testMode?: boolean;
     candidateValues: Array<{ subject: string; valueText: string; source: string }>;
   };
   lossPoint: {
@@ -9221,7 +9237,8 @@ function workflowPricingAnswer(
  * Level two of the pricing contract: if the promotion job has not produced a
  * canonical fact yet, a trusted crawl may still answer deterministically from
  * directly extracted pricing evidence. This never invokes free-form model
- * generation and is unavailable to unverified businesses.
+ * generation. The owner Test workflow may use this evidence before ownership
+ * verification; customer traffic remains gated below.
  */
 type VerifiedRetrievedPricingAttempt = {
   answer: StructuredFactAnswer | null;
@@ -9235,13 +9252,29 @@ async function verifiedRetrievedPricingAnswer(
   currentPage?: string | null,
   workflow?: ActiveWorkflowAnswerContext,
   existingRetrieval?: RetrievalResult,
+  allowUnverifiedTest = false,
 ): Promise<VerifiedRetrievedPricingAttempt> {
   const queryContext = retrievalContext(business, question, undefined, currentPage, workflow);
   const retrieval = existingRetrieval
     ?? await databaseRetrieval(business, queryContext.normalizedQuery, queryContext.expandedQuery, "pricing")
     ?? memoryRetrieval(business, queryContext.normalizedQuery, queryContext.expandedQuery, "pricing");
   const sourceById = new Map(business.sources.filter((source) => source.contentType === "web_page" && source.crawlStatus === "ready").map((source) => [source.id, source]));
-  const matches = retrieval.matches.filter((match) => sourceById.has(match.chunk.sourceId)).slice(0, 8);
+  const rankedMatches = retrieval.matches.filter((match) => sourceById.has(match.chunk.sourceId));
+  const firstPartyPricingMatches = rankedMatches.filter((match) => {
+    const source = sourceById.get(match.chunk.sourceId);
+    if (!source) return false;
+    return pricingSourceTrust(source, business.websiteUrl) === "first_party_pricing";
+  });
+  const firstPartyProductMatches = rankedMatches.filter((match) => {
+    const source = sourceById.get(match.chunk.sourceId);
+    if (!source) return false;
+    return pricingSourceTrust(source, business.websiteUrl) === "first_party_product";
+  });
+  // Only first-party pricing/product/signup evidence can answer this critical
+  // fact. Comparison and affiliate pages remain visible in the audit, but can
+  // never contribute values to the deterministic customer answer. Prefer the
+  // dedicated pricing page over homepage or product-page pricing mentions.
+  const matches = (firstPartyPricingMatches.length ? firstPartyPricingMatches : firstPartyProductMatches).slice(0, 8);
   if (!matches.length) return { answer: null, retrieval, pricingCandidates: [] };
   const candidates = extractWebsitePricingCandidates({
     sources: [...sourceById.values()].map((source) => ({
@@ -9255,7 +9288,7 @@ async function verifiedRetrievedPricingAnswer(
     chunks: matches.map((match) => ({ sourceId: match.chunk.sourceId, content: match.chunk.content, metadata: match.chunk.metadata })),
   });
   const pricingCandidates = candidates.map((candidate) => ({ subject: candidate.subject, valueText: candidate.valueText, source: candidate.sourceLabel }));
-  if (business.ownershipStatus !== "verified" && !business.isInternalDemo) {
+  if (!allowUnverifiedTest && business.ownershipStatus !== "verified" && !business.isInternalDemo) {
     return { answer: null, retrieval, pricingCandidates };
   }
   const facts = candidates.map((candidate) => normalizeBusinessFact({
@@ -9273,14 +9306,14 @@ async function verifiedRetrievedPricingAnswer(
     value: candidate.value,
     valueText: candidate.valueText,
     sourceType: "website",
-    authority: "owner_verified",
+    authority: allowUnverifiedTest ? "website" : "owner_verified",
     sourceId: candidate.sourceId,
     sourceUrl: candidate.sourceUrl,
     sourceLabel: candidate.sourceLabel,
     sourceHash: candidate.sourceHash,
     extractedAt: new Date().toISOString(),
     lastSeenAt: candidate.observedAt,
-    verificationStatus: "VERIFIED",
+    verificationStatus: allowUnverifiedTest ? "NEEDS_REVIEW" : "VERIFIED",
     confidence: candidate.confidence,
     freshnessPolicy: "daily",
     observedAt: candidate.observedAt,
@@ -9435,6 +9468,7 @@ function memoryRetrieval(business: Business, question: string, expandedQuery = q
         fusionScore: matches.find((candidate) => candidate.chunk.id === match.chunk.id)?.score ?? 0,
         evidenceScore: match.evidenceScore,
         sourceType: match.sourceType ?? "web_page",
+        ...(source ? { pricingTrust: pricingSourceTrust(source, business.websiteUrl) } : {}),
         sourceBoost: match.sourceBoost ?? 0,
         rerankScore: match.score,
         selected: index < 4,
@@ -9573,6 +9607,7 @@ async function databaseRetrieval(business: Business, question: string, expandedQ
         fusionScore: match?.score ?? 0,
         evidenceScore: match?.evidenceScore ?? 0,
         sourceType: source ? sourceSemanticType(source) : "web_page",
+        ...(source ? { pricingTrust: pricingSourceTrust(source, business.websiteUrl) } : {}),
         sourceBoost: source ? sourceBoost(intent, source) : 0,
         rerankScore: selected?.score ?? null,
         selected: Boolean(selected),
@@ -9607,6 +9642,7 @@ type PricingAuditInput = {
   extractedCandidates: Array<{ subject: string; valueText: string; source: string }>;
   canonicalVerifiedFacts: number;
   ownershipAllowed: boolean;
+  testMode?: boolean;
 };
 
 function buildRetrievalAudit(
@@ -9640,6 +9676,12 @@ function buildRetrievalAudit(
         code: "ownership_gate",
         label: "Blocked by ownership verification",
         detail: "Pricing evidence was found, but website-derived pricing cannot answer customers until the business is verified.",
+      };
+    } else if (pricing.testMode && pricing.canonicalVerifiedFacts === 0) {
+      lossPoint = {
+        code: "none",
+        label: "Test mode passed",
+        detail: "Website pricing evidence was allowed for the owner Test workflow. Ownership verification is still required before publishing to customers.",
       };
     } else if (pricing.canonicalVerifiedFacts === 0) {
       lossPoint = {
@@ -9698,6 +9740,7 @@ function buildRetrievalAudit(
       pricing: {
         extractedCandidates: pricing.extractedCandidates.length,
         canonicalVerifiedFacts: pricing.canonicalVerifiedFacts,
+        ...(pricing.testMode ? { testMode: true } : {}),
         candidateValues: pricing.extractedCandidates.slice(0, 8),
       },
     } : {}),
@@ -10134,7 +10177,7 @@ async function answerQuestion(
     recordRetrieval(pricingRetrieval.mode, pricingRetrieval.latencyMs);
   }
   const retrievedPricingAttempt = pricingRetrieval
-    ? await verifiedRetrievedPricingAnswer(business, question, options.currentPage, options.workflow, pricingRetrieval)
+    ? await verifiedRetrievedPricingAnswer(business, question, options.currentPage, options.workflow, pricingRetrieval, options.diagnostics === true)
     : null;
   const retrievedPricing = retrievedPricingAttempt?.answer ?? null;
   const pricingAnswerability = pricingRetrieval
@@ -10146,7 +10189,8 @@ async function answerQuestion(
       pricing: {
         extractedCandidates: retrievedPricingAttempt.pricingCandidates,
         canonicalVerifiedFacts: canonicalVerifiedPricingFactsForAnswer(business).length,
-        ownershipAllowed: business.ownershipStatus === "verified" || business.isInternalDemo === true,
+        ownershipAllowed: business.ownershipStatus === "verified" || business.isInternalDemo === true || options.diagnostics === true,
+        testMode: options.diagnostics === true,
       },
     })
     : null;
