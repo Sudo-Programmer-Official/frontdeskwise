@@ -105,6 +105,7 @@ import {
   sourceAllowedForIntent,
   sourceBoost,
   sourceSemanticType,
+  type AnswerabilityDecision,
   type RetrievalIntent,
 } from "./retrieval.js";
 import {
@@ -840,6 +841,8 @@ type Message = {
     qnaId?: string | null;
     qnaStatus?: BusinessQnaStatus | null;
     fallbackToRag?: boolean;
+    candidates?: RetrievalCandidateDiagnostic[];
+    retrievalAudit?: RetrievalAudit | null;
   };
   createdAt: string;
 };
@@ -8846,11 +8849,13 @@ function rememberGap(business: Business, question: string, intent: RetrievalInte
 
 type RetrievalCandidateDiagnostic = {
   rank: number;
+  rerankRank: number | null;
   chunkId: string;
   sourceId: string;
   source: string;
   url: string;
   headingPath: string[];
+  contentPreview: string;
   lexicalScore: number | null;
   vectorScore: number | null;
   fusionScore: number;
@@ -8860,6 +8865,44 @@ type RetrievalCandidateDiagnostic = {
   rerankScore: number | null;
   selected: boolean;
   rejectionReason: string | null;
+};
+
+type RetrievalAudit = {
+  version: 1;
+  query: {
+    normalized: string;
+    expanded: string;
+    intent: RetrievalIntent;
+  };
+  index: {
+    totalChunks: number;
+    embeddedChunks: number;
+    lexicalCandidates: number;
+    vectorCandidates: number;
+    fusedCandidates: number;
+    mode: string;
+  };
+  rerank: {
+    formula: string;
+    selectedCount: number;
+    latencyMs: number;
+  };
+  answerability?: {
+    score: number;
+    threshold: number;
+    reason: string;
+  };
+  pricing?: {
+    extractedCandidates: number;
+    canonicalVerifiedFacts: number;
+    candidateValues: Array<{ subject: string; valueText: string; source: string }>;
+  };
+  lossPoint: {
+    code: string;
+    label: string;
+    detail: string;
+  };
+  candidates: RetrievalCandidateDiagnostic[];
 };
 
 type RetrievalMatch = {
@@ -8880,6 +8923,7 @@ type RetrievalResult = {
   normalizedQuery: string;
   expandedQuery: string;
   candidates: RetrievalCandidateDiagnostic[];
+  index: RetrievalAudit["index"];
 };
 
 type RetrievalContext = {
@@ -9179,19 +9223,26 @@ function workflowPricingAnswer(
  * directly extracted pricing evidence. This never invokes free-form model
  * generation and is unavailable to unverified businesses.
  */
+type VerifiedRetrievedPricingAttempt = {
+  answer: StructuredFactAnswer | null;
+  retrieval: RetrievalResult;
+  pricingCandidates: Array<{ subject: string; valueText: string; source: string }>;
+};
+
 async function verifiedRetrievedPricingAnswer(
   business: Business,
   question: string,
   currentPage?: string | null,
   workflow?: ActiveWorkflowAnswerContext,
-): Promise<StructuredFactAnswer | null> {
-  if (business.ownershipStatus !== "verified" && !business.isInternalDemo) return null;
+  existingRetrieval?: RetrievalResult,
+): Promise<VerifiedRetrievedPricingAttempt> {
   const queryContext = retrievalContext(business, question, undefined, currentPage, workflow);
-  const retrieval = await databaseRetrieval(business, queryContext.normalizedQuery, queryContext.expandedQuery, "pricing")
+  const retrieval = existingRetrieval
+    ?? await databaseRetrieval(business, queryContext.normalizedQuery, queryContext.expandedQuery, "pricing")
     ?? memoryRetrieval(business, queryContext.normalizedQuery, queryContext.expandedQuery, "pricing");
   const sourceById = new Map(business.sources.filter((source) => source.contentType === "web_page" && source.crawlStatus === "ready").map((source) => [source.id, source]));
   const matches = retrieval.matches.filter((match) => sourceById.has(match.chunk.sourceId)).slice(0, 8);
-  if (!matches.length) return null;
+  if (!matches.length) return { answer: null, retrieval, pricingCandidates: [] };
   const candidates = extractWebsitePricingCandidates({
     sources: [...sourceById.values()].map((source) => ({
       id: source.id,
@@ -9203,6 +9254,10 @@ async function verifiedRetrievedPricingAnswer(
     })),
     chunks: matches.map((match) => ({ sourceId: match.chunk.sourceId, content: match.chunk.content, metadata: match.chunk.metadata })),
   });
+  const pricingCandidates = candidates.map((candidate) => ({ subject: candidate.subject, valueText: candidate.valueText, source: candidate.sourceLabel }));
+  if (business.ownershipStatus !== "verified" && !business.isInternalDemo) {
+    return { answer: null, retrieval, pricingCandidates };
+  }
   const facts = candidates.map((candidate) => normalizeBusinessFact({
     id: stableBusinessFactId([
       business.id,
@@ -9230,7 +9285,7 @@ async function verifiedRetrievedPricingAnswer(
     freshnessPolicy: "daily",
     observedAt: candidate.observedAt,
   }));
-  return workflowPricingAnswer(business, question, workflow, currentPage, facts);
+  return { answer: workflowPricingAnswer(business, question, workflow, currentPage, facts), retrieval, pricingCandidates };
 }
 
 function workflowScopedMatches(matches: RetrievalMatch[], workflow: ActiveWorkflowAnswerContext | undefined, intent: RetrievalIntent): RetrievalMatch[] {
@@ -9352,6 +9407,11 @@ function memoryRetrieval(business: Business, question: string, expandedQuery = q
   const rerankStartedAt = performance.now();
   const ranked = rankMatches(matches, business.sources, intent, 10);
   const rerankLatencyMs = performance.now() - rerankStartedAt;
+  const rawRankByChunk = new Map(matches
+    .slice()
+    .sort((left, right) => right.score - left.score || right.evidenceScore - left.evidenceScore)
+    .map((match, index) => [match.chunk.id, index + 1] as const));
+  const rerankRankByChunk = new Map(ranked.map((match, index) => [match.chunk.id, index + 1] as const));
   return {
     matches: ranked,
     mode: "memory_lexical",
@@ -9362,23 +9422,33 @@ function memoryRetrieval(business: Business, question: string, expandedQuery = q
     candidates: ranked.map((match, index) => {
       const source = business.sources.find((item) => item.id === match.chunk.sourceId);
       return {
-        rank: index + 1,
+        rank: rawRankByChunk.get(match.chunk.id) ?? index + 1,
+        rerankRank: rerankRankByChunk.get(match.chunk.id) ?? null,
         chunkId: match.chunk.id,
         sourceId: match.chunk.sourceId,
         source: source?.title ?? "Business source",
         url: source?.url ?? "",
         headingPath: Array.isArray(match.chunk.metadata.headingPath) ? match.chunk.metadata.headingPath.filter((item): item is string => typeof item === "string") : [],
+        contentPreview: match.chunk.content.replace(/\s+/g, " ").trim().slice(0, 480),
         lexicalScore: null,
         vectorScore: null,
-        fusionScore: match.score,
+        fusionScore: matches.find((candidate) => candidate.chunk.id === match.chunk.id)?.score ?? 0,
         evidenceScore: match.evidenceScore,
         sourceType: match.sourceType ?? "web_page",
         sourceBoost: match.sourceBoost ?? 0,
         rerankScore: match.score,
         selected: index < 4,
-        rejectionReason: null,
+        rejectionReason: index < 4 ? null : "reranked_below_context_top_4",
       };
     }),
+    index: {
+      totalChunks: business.chunks.length,
+      embeddedChunks: business.chunks.filter((chunk) => Boolean(chunk.embeddingModel && chunk.embeddingDimensions)).length,
+      lexicalCandidates: matches.length,
+      vectorCandidates: 0,
+      fusedCandidates: matches.length,
+      mode: "memory_lexical",
+    },
   };
 }
 
@@ -9476,6 +9546,11 @@ async function databaseRetrieval(business: Business, question: string, expandedQ
     const ranked = rankMatches(matches, business.sources, intent, 10);
     const rerankLatencyMs = performance.now() - rerankStartedAt;
     const selectedByChunk = new Map(ranked.map((match) => [match.chunk.id, match]));
+    const rawRankByChunk = new Map(matches
+      .slice()
+      .sort((left, right) => right.score - left.score || right.evidenceScore - left.evidenceScore)
+      .map((match, index) => [match.chunk.id, index + 1] as const));
+    const rerankRankByChunk = new Map(ranked.map((match, index) => [match.chunk.id, index + 1] as const));
     const sourceById = new Map(business.sources.map((source) => [source.id, source]));
     const candidates = [...records.values()].map(({ row, lexicalRank, vectorRank }) => {
       const chunkId = String(row.id);
@@ -9485,12 +9560,14 @@ async function databaseRetrieval(business: Business, question: string, expandedQ
       const metadata = asRecord(row.metadata);
       const allowed = !source || sourceAllowedForIntent(intent, source);
       return {
-        rank: 0,
+        rank: rawRankByChunk.get(chunkId) ?? 0,
+        rerankRank: rerankRankByChunk.get(chunkId) ?? null,
         chunkId,
         sourceId: String(row.source_id),
         source: source?.title ?? "Business source",
         url: source?.url ?? "",
         headingPath: Array.isArray(metadata.headingPath) ? metadata.headingPath.filter((item): item is string => typeof item === "string") : [],
+        contentPreview: String(row.content).replace(/\s+/g, " ").trim().slice(0, 480),
         lexicalScore: row.lexical_score === undefined || row.lexical_score === null ? null : Number(row.lexical_score),
         vectorScore: row.vector_score === undefined || row.vector_score === null ? null : Number(row.vector_score),
         fusionScore: match?.score ?? 0,
@@ -9501,21 +9578,132 @@ async function databaseRetrieval(business: Business, question: string, expandedQ
         selected: Boolean(selected),
         rejectionReason: !allowed ? "irrelevant_source_type" : selected ? null : "reranked_below_top_10",
       } satisfies RetrievalCandidateDiagnostic;
-    }).sort((left, right) => right.fusionScore - left.fusionScore || right.evidenceScore - left.evidenceScore)
-      .map((candidate, index) => ({ ...candidate, rank: index + 1 }));
+    }).sort((left, right) => left.rank - right.rank || right.evidenceScore - left.evidenceScore);
+    const mode = vectorResult.rowCount ? "hybrid_rrf" : "postgres_full_text";
     return {
       matches: ranked,
-      mode: vectorResult.rowCount ? "hybrid_rrf" : "postgres_full_text",
+      mode,
       latencyMs: Date.now() - startedAt,
       rerankLatencyMs,
       normalizedQuery: question,
       expandedQuery,
       candidates: candidates.slice(0, 10),
+      index: {
+        totalChunks: business.chunks.length,
+        embeddedChunks: business.chunks.filter((chunk) => Boolean(chunk.embeddingModel && chunk.embeddingDimensions)).length,
+        lexicalCandidates: lexicalResult.rowCount ?? lexicalResult.rows.length,
+        vectorCandidates: vectorResult.rowCount ?? vectorResult.rows.length,
+        fusedCandidates: records.size,
+        mode,
+      },
     };
   } catch (error) {
     app.log.warn({ error: error instanceof Error ? error.message : "unknown retrieval error", businessId: business.id }, "Database retrieval fell back to memory");
     return null;
   }
+}
+
+type PricingAuditInput = {
+  extractedCandidates: Array<{ subject: string; valueText: string; source: string }>;
+  canonicalVerifiedFacts: number;
+  ownershipAllowed: boolean;
+};
+
+function buildRetrievalAudit(
+  retrieval: RetrievalResult,
+  options: { answerability?: AnswerabilityDecision; pricing?: PricingAuditInput } = {},
+): RetrievalAudit {
+  const { answerability, pricing } = options;
+  let lossPoint: RetrievalAudit["lossPoint"];
+
+  if (pricing) {
+    if (retrieval.index.lexicalCandidates === 0 && retrieval.index.vectorCandidates === 0) {
+      lossPoint = {
+        code: "not_in_index_or_no_match",
+        label: "No lexical or vector hit",
+        detail: "The pricing question produced no candidates from either full-text search or the vector index.",
+      };
+    } else if (retrieval.matches.length === 0) {
+      lossPoint = {
+        code: "removed_before_context",
+        label: "Removed before context assembly",
+        detail: "Candidates existed, but source-type filtering or the reranker left no usable context for the answer.",
+      };
+    } else if (pricing.extractedCandidates.length === 0) {
+      lossPoint = {
+        code: "pricing_extraction_miss",
+        label: "Retrieved, but no price was extracted",
+        detail: "The returned chunks contain retrieval evidence, but deterministic pricing extraction found no plan, amount, or contact-sales value.",
+      };
+    } else if (!pricing.ownershipAllowed) {
+      lossPoint = {
+        code: "ownership_gate",
+        label: "Blocked by ownership verification",
+        detail: "Pricing evidence was found, but website-derived pricing cannot answer customers until the business is verified.",
+      };
+    } else if (pricing.canonicalVerifiedFacts === 0) {
+      lossPoint = {
+        code: "canonical_fact_gate",
+        label: "Not promoted to a canonical fact",
+        detail: "Pricing evidence was extracted from the website, but no verified canonical pricing fact is available yet.",
+      };
+    } else {
+      lossPoint = {
+        code: "downstream_answer_gate",
+        label: "Rejected after retrieval",
+        detail: "The index and pricing extractor found evidence; inspect the candidate values and downstream answer gate.",
+      };
+    }
+  } else if (retrieval.matches.length === 0) {
+    lossPoint = {
+      code: "no_usable_context",
+      label: "No usable context",
+      detail: "No candidate survived retrieval and source-type filtering.",
+    };
+  } else if (answerability && !answerability.answerable) {
+    lossPoint = {
+      code: "answerability_gate",
+      label: "Below answerability threshold",
+      detail: `The top evidence score was ${answerability.score.toFixed(2)} against a ${answerability.threshold.toFixed(2)} threshold (${answerability.reason}).`,
+    };
+  } else {
+    lossPoint = {
+      code: "none",
+      label: "No retrieval loss detected",
+      detail: "Usable context survived the retrieval and reranking stages.",
+    };
+  }
+
+  return {
+    version: 1,
+    query: {
+      normalized: retrieval.normalizedQuery,
+      expanded: retrieval.expandedQuery,
+      intent: classifyQuestionIntent(retrieval.normalizedQuery),
+    },
+    index: retrieval.index,
+    rerank: {
+      formula: "0.45 × normalized fusion + 0.45 × evidence + source-type boost − duplicate penalty",
+      selectedCount: retrieval.matches.length,
+      latencyMs: Math.max(0, Math.round(retrieval.rerankLatencyMs)),
+    },
+    ...(answerability ? {
+      answerability: {
+        score: answerability.score,
+        threshold: answerability.threshold,
+        reason: answerability.reason,
+      },
+    } : {}),
+    ...(pricing ? {
+      pricing: {
+        extractedCandidates: pricing.extractedCandidates.length,
+        canonicalVerifiedFacts: pricing.canonicalVerifiedFacts,
+        candidateValues: pricing.extractedCandidates.slice(0, 8),
+      },
+    } : {}),
+    lossPoint,
+    candidates: retrieval.candidates,
+  };
 }
 
 function extractiveAnswer(
@@ -9671,7 +9859,7 @@ function structuredFactAnswer(
 async function answerQuestion(
   business: Business,
   question: string,
-  options: { recordGap?: boolean; conversation?: Conversation; currentPage?: string | null; workflow?: ActiveWorkflowAnswerContext; workflowStep?: ActionStep } = {},
+  options: { recordGap?: boolean; diagnostics?: boolean; conversation?: Conversation; currentPage?: string | null; workflow?: ActiveWorkflowAnswerContext; workflowStep?: ActionStep } = {},
 ) {
   const answerStartedAt = performance.now();
   const performanceTiming = {
@@ -9931,10 +10119,38 @@ async function answerQuestion(
       performance: { ...performanceTiming, backendTotalMs: performance.now() - answerStartedAt },
     };
   }
-  const retrievedPricing = initialIntent === "pricing"
-    ? await verifiedRetrievedPricingAnswer(business, question, options.currentPage, options.workflow)
+  const pricingRetrievalContext = initialIntent === "pricing"
+    && (business.ownershipStatus === "verified" || business.isInternalDemo === true || options.diagnostics === true)
+    ? retrievalContext(business, question, options.conversation, options.currentPage, options.workflow)
     : null;
-  if (retrievedPricing) {
+  const pricingRetrieval = pricingRetrievalContext
+    ? await databaseRetrieval(business, pricingRetrievalContext.normalizedQuery, pricingRetrievalContext.expandedQuery, "pricing")
+      ?? memoryRetrieval(business, pricingRetrievalContext.normalizedQuery, pricingRetrievalContext.expandedQuery, "pricing")
+    : null;
+  if (pricingRetrieval && options.workflow) pricingRetrieval.matches = workflowScopedMatches(pricingRetrieval.matches, options.workflow, "pricing");
+  if (pricingRetrieval) {
+    performanceTiming.retrievalMs = pricingRetrieval.latencyMs;
+    performanceTiming.rerankMs = pricingRetrieval.rerankLatencyMs;
+    recordRetrieval(pricingRetrieval.mode, pricingRetrieval.latencyMs);
+  }
+  const retrievedPricingAttempt = pricingRetrieval
+    ? await verifiedRetrievedPricingAnswer(business, question, options.currentPage, options.workflow, pricingRetrieval)
+    : null;
+  const retrievedPricing = retrievedPricingAttempt?.answer ?? null;
+  const pricingAnswerability = pricingRetrieval
+    ? answerabilityDecision(pricingRetrieval.matches, business.sources, "pricing")
+    : null;
+  const pricingAudit = retrievedPricingAttempt && pricingRetrieval
+    ? buildRetrievalAudit(pricingRetrieval, {
+      answerability: pricingAnswerability ?? undefined,
+      pricing: {
+        extractedCandidates: retrievedPricingAttempt.pricingCandidates,
+        canonicalVerifiedFacts: canonicalVerifiedPricingFactsForAnswer(business).length,
+        ownershipAllowed: business.ownershipStatus === "verified" || business.isInternalDemo === true,
+      },
+    })
+    : null;
+  if (retrievedPricing && retrievedPricingAttempt) {
     const modelUsage: ModelUsage = {
       route: "tier0",
       model: null,
@@ -9966,6 +10182,7 @@ async function answerQuestion(
         qnaId: qnaMatch?.qna.id ?? null,
         qnaStatus: qnaMatch?.qna.status ?? null,
         fallbackToRag: false,
+        retrievalAudit: pricingAudit,
         ...modelUsage,
       },
       modelUsage,
@@ -9998,7 +10215,21 @@ async function answerQuestion(
       quickActions: [knowledgeGapContactAction],
       confidenceScore: 0,
       confidenceBand: "low" as const,
-      retrieval: { mode: "pricing_requires_verified_fact", candidateCount: 0, topScore: 0, qnaMatch: Boolean(qnaMatch), qnaMatchConfidence: qnaMatch?.score, qnaLookupLatencyMs, qnaId: qnaMatch?.qna.id ?? null, qnaStatus: qnaMatch?.qna.status ?? null, fallbackToRag: true, ...modelUsage },
+      retrieval: {
+        mode: "pricing_requires_verified_fact",
+        intent: initialIntent,
+        candidateCount: pricingRetrieval?.matches.length ?? 0,
+        topScore: pricingAnswerability?.score ?? 0,
+        candidates: pricingRetrieval?.candidates ?? [],
+        retrievalAudit: pricingAudit,
+        qnaMatch: Boolean(qnaMatch),
+        qnaMatchConfidence: qnaMatch?.score,
+        qnaLookupLatencyMs,
+        qnaId: qnaMatch?.qna.id ?? null,
+        qnaStatus: qnaMatch?.qna.status ?? null,
+        fallbackToRag: true,
+        ...modelUsage,
+      },
       modelUsage,
       primaryCta: undefined,
       performance: { ...performanceTiming, backendTotalMs: performance.now() - answerStartedAt },
@@ -10064,6 +10295,7 @@ async function answerQuestion(
     answerabilityThreshold: answerability.threshold,
     answerability: directSensitiveEvidence ? answerability.reason : "insufficient_sensitive_claim_evidence",
     candidates: retrieval.candidates,
+    retrievalAudit: buildRetrievalAudit(retrieval, { answerability }),
     qnaMatch: Boolean(qnaMatch),
     qnaMatchConfidence: qnaMatch?.score,
     qnaLookupLatencyMs,
@@ -14279,11 +14511,11 @@ async function withConversationTurnLock<T>(conversationId: string, task: () => P
   }
 }
 
-async function recordConversationQuestion(business: Business, conversation: Conversation, question: string, options: { currentPage?: string | null; clientMessageId?: string } = {}) {
+async function recordConversationQuestion(business: Business, conversation: Conversation, question: string, options: { currentPage?: string | null; clientMessageId?: string; diagnostics?: boolean } = {}) {
   return withConversationTurnLock(conversation.id, () => recordConversationQuestionUnlocked(business, conversation, question, options));
 }
 
-async function recordConversationQuestionUnlocked(business: Business, conversation: Conversation, question: string, options: { currentPage?: string | null; clientMessageId?: string } = {}) {
+async function recordConversationQuestionUnlocked(business: Business, conversation: Conversation, question: string, options: { currentPage?: string | null; clientMessageId?: string; diagnostics?: boolean } = {}) {
   if (conversationIsTerminal(conversation)) throw httpError(409, "Conversation is closed; start a new conversation");
   const activeAction = conversation.actionState ? business.actions.find((candidate) => candidate.id === conversation.actionState?.actionId) ?? null : null;
   const activeWorkflow = activeAction && conversation.actionState?.status === "active"
@@ -14400,6 +14632,7 @@ async function recordConversationQuestionUnlocked(business: Business, conversati
       ?? await answerQuestion(business, question, {
         conversation,
         currentPage: options.currentPage,
+        ...(options.diagnostics ? { diagnostics: true } : {}),
         ...(activeWorkflow ? { workflow: activeWorkflow } : {}),
       });
   } catch (error) {
@@ -22147,7 +22380,7 @@ app.post("/api/v1/demo/:slug/conversations/:conversationId/messages", async (req
   let conversation = maybeConversation(business, requiredString(params.conversationId, "conversationId", 120));
   conversation = await conversationForIncomingMessage(business, conversation, optionalString(body.sessionId, 160));
   const question = requiredString(body.question, "question", 1_000);
-  const result = await recordConversationQuestion(business, conversation, question);
+  const result = await recordConversationQuestion(business, conversation, question, { diagnostics: true });
   return {
     conversationId: conversation.id,
     conversation: conversationStatusPayload(conversation, business, result.primaryCta ? [result.primaryCta] : undefined),

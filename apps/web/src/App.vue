@@ -360,10 +360,52 @@ interface TestConversationMessage {
   content: string;
   grounded: boolean;
   citations: Array<{ title?: string; url?: string; pageType?: string }>;
+  retrieval?: TestRetrieval;
   quickActions: Array<{ label: string; question: string }>;
   primaryCta?: { actionId: string; key: string; label: string; executionMode: "DIRECT_LINK" | "FORM_FLOW" | "PROVIDER_FLOW" | "PHONE" | "EMAIL" | "HANDOFF" | "API_ACTION"; trackingKey: string; url?: string; question?: string } | null;
   action: TestConversationAction | null;
   formValues: Record<string, string>;
+}
+
+interface TestRetrievalCandidate {
+  rank: number;
+  rerankRank: number | null;
+  chunkId: string;
+  sourceId: string;
+  source: string;
+  url: string;
+  headingPath: string[];
+  contentPreview: string;
+  lexicalScore: number | null;
+  vectorScore: number | null;
+  fusionScore: number;
+  evidenceScore: number;
+  sourceType: string;
+  sourceBoost: number;
+  rerankScore: number | null;
+  selected: boolean;
+  rejectionReason: string | null;
+}
+
+interface TestRetrievalAudit {
+  version: 1;
+  query: { normalized: string; expanded: string; intent: string };
+  index: { totalChunks: number; embeddedChunks: number; lexicalCandidates: number; vectorCandidates: number; fusedCandidates: number; mode: string };
+  rerank: { formula: string; selectedCount: number; latencyMs: number };
+  answerability?: { score: number; threshold: number; reason: string };
+  pricing?: { extractedCandidates: number; canonicalVerifiedFacts: number; candidateValues: Array<{ subject: string; valueText: string; source: string }> };
+  lossPoint: { code: string; label: string; detail: string };
+  candidates: TestRetrievalCandidate[];
+}
+
+interface TestRetrieval {
+  mode?: string;
+  intent?: string;
+  candidateCount?: number;
+  topScore?: number;
+  rerankLatencyMs?: number;
+  candidates?: TestRetrievalCandidate[];
+  retrievalAudit?: TestRetrievalAudit | null;
 }
 
 type TestAnswerPayload = {
@@ -372,7 +414,7 @@ type TestAnswerPayload = {
   grounded?: boolean;
   confidenceScore?: number;
   confidenceBand?: "high" | "medium" | "low";
-  retrieval?: { mode?: string };
+  retrieval?: TestRetrieval;
   citations?: Array<{ title?: string; url?: string; pageType?: string }>;
   quickActions?: Array<{ label: string; question: string }>;
   primaryCta?: TestConversationMessage["primaryCta"];
@@ -8623,6 +8665,7 @@ function appendTestAssistantMessage(payload: TestAnswerPayload): TestConversatio
     content: payload.answer ?? "",
     grounded: Boolean(payload.grounded),
     citations: payload.citations ?? [],
+    retrieval: payload.retrieval,
     quickActions: payload.quickActions ?? [],
     primaryCta: payload.primaryCta ?? null,
     action: payload.action ?? null,
@@ -8652,6 +8695,7 @@ async function askQuestion() {
     content: question,
     grounded: false,
     citations: [],
+    retrieval: undefined,
     quickActions: [],
     action: null,
     formValues: {},

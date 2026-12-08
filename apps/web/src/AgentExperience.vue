@@ -138,10 +138,51 @@ interface TestMessage {
   content: string;
   grounded: boolean;
   citations: Array<{ title?: string; url?: string; pageType?: string }>;
+  retrieval?: TestRetrieval;
   quickActions: Array<{ label: string; question: string }>;
   primaryCta?: { actionId: string; key: string; label: string; executionMode: "DIRECT_LINK" | "FORM_FLOW" | "PROVIDER_FLOW" | "PHONE" | "EMAIL" | "HANDOFF" | "API_ACTION"; trackingKey: string; url?: string; question?: string } | null;
   action: TestAction | null;
   formValues: Record<string, string>;
+}
+
+interface TestRetrievalCandidate {
+  rank: number;
+  rerankRank: number | null;
+  chunkId: string;
+  source: string;
+  url: string;
+  headingPath: string[];
+  contentPreview: string;
+  lexicalScore: number | null;
+  vectorScore: number | null;
+  fusionScore: number;
+  evidenceScore: number;
+  sourceType: string;
+  sourceBoost: number;
+  rerankScore: number | null;
+  selected: boolean;
+  rejectionReason: string | null;
+}
+
+interface TestRetrievalAudit {
+  version: 1;
+  query: { normalized: string; expanded: string; intent: string };
+  index: { totalChunks: number; embeddedChunks: number; lexicalCandidates: number; vectorCandidates: number; fusedCandidates: number; mode: string };
+  rerank: { formula: string; selectedCount: number; latencyMs: number };
+  answerability?: { score: number; threshold: number; reason: string };
+  pricing?: { extractedCandidates: number; canonicalVerifiedFacts: number; candidateValues: Array<{ subject: string; valueText: string; source: string }> };
+  lossPoint: { code: string; label: string; detail: string };
+  candidates: TestRetrievalCandidate[];
+}
+
+interface TestRetrieval {
+  mode?: string;
+  intent?: string;
+  candidateCount?: number;
+  topScore?: number;
+  rerankLatencyMs?: number;
+  candidates?: TestRetrievalCandidate[];
+  retrievalAudit?: TestRetrievalAudit | null;
 }
 
 interface TestModel {
@@ -286,6 +327,9 @@ const sessionHasGroundedAnswer = computed(() => props.test.messages.some((messag
 const sessionSourceCount = computed(() => new Set(props.test.messages.flatMap((message) => message.citations.map((citation) => citation.url || citation.title || ""))).size);
 const sessionHasAction = computed(() => props.test.messages.some((message) => Boolean(message.action)));
 const sessionHasCompletedAction = computed(() => props.test.messages.some((message) => message.action?.status === "completed"));
+const latestTestRetrieval = computed(() => [...props.test.messages].reverse().find((message) => message.role === "assistant" && message.retrieval)?.retrieval ?? null);
+const latestRetrievalAudit = computed(() => latestTestRetrieval.value?.retrievalAudit ?? null);
+const retrievalAuditHealthy = computed(() => latestRetrievalAudit.value?.lossPoint.code === "none");
 const testCompleted = computed(() => props.agentTested || props.test.messages.some((message) => message.role === "user" && message.content.trim()));
 const openKnowledgeGaps = computed(() => props.knowledgeGaps.filter((gap) => gap.status === "open"));
 const knowledgeLastUpdated = computed(() => {
@@ -965,6 +1009,14 @@ function openLiveWebsite(): void {
       <article class="test-conversation panel">
         <div class="test-conversation-header"><div><p class="section-kicker">Production conversation</p><h3>Test what customers will experience</h3><p>Use the same widget shell to check answers, actions, forms, and handoff.</p></div><span v-if="test.conversationId" class="conversation-status">Conversation active</span></div>
         <WidgetPreview :assistant-name="agentDraft.assistantName" :welcome-message="agentDraft.welcomeMessage" :business-name="businessName" :website-url="websiteUrl" :widget-color="safeWidgetColor" :widget-theme="agentDraft.widgetTheme" :widget-position="agentDraft.widgetPosition" :widget-default-mode="agentDraft.widgetDefaultMode" :widget-allow-expand="agentDraft.widgetAllowExpand" :quick-actions="agentDraft.widgetQuickActions" :show-lead-capture="agentDraft.showLeadCapture" :require-lead-consent="agentDraft.requireLeadConsent" :privacy-notice-url="agentDraft.privacyNoticeUrl" :show-ai-disclosure="agentDraft.showAiDisclosure" :citation-visibility="agentDraft.citationVisibility" :tone="agentDraft.tone" :fallback-behavior="agentDraft.fallbackBehavior" :human-handoff-enabled="agentDraft.humanHandoffEnabled" :widget-logo-url="logoPreview || agentDraft.widgetLogoUrl" :state="testWidgetState" :show-scenario-selector="false" :mode="previewMode" @change-mode="previewMode = $event" @ask="ask" @submit-action="submitPreviewAction" />
+        <section v-if="latestRetrievalAudit" class="retrieval-audit-card" aria-label="Retrieval audit">
+          <div class="retrieval-audit-heading"><div><p class="section-kicker">Owner-only retrieval audit</p><h4>Where did this answer lose the evidence?</h4></div><span :class="['retrieval-audit-status', retrievalAuditHealthy ? 'healthy' : 'attention']">{{ retrievalAuditHealthy ? 'Context survived' : latestRetrievalAudit.lossPoint.label }}</span></div>
+          <div class="retrieval-audit-metrics"><div><strong>{{ latestRetrievalAudit.index.vectorCandidates }}</strong><span>vector hits</span></div><div><strong>{{ latestRetrievalAudit.index.lexicalCandidates }}</strong><span>full-text hits</span></div><div><strong>{{ latestRetrievalAudit.index.fusedCandidates }}</strong><span>fused</span></div><div><strong>{{ latestRetrievalAudit.rerank.selectedCount }}</strong><span>after rerank</span></div></div>
+          <div class="retrieval-audit-query"><span>Intent · {{ latestRetrievalAudit.query.intent }}</span><code>{{ latestRetrievalAudit.query.normalized }}</code><small>Expanded: {{ latestRetrievalAudit.query.expanded }}</small></div>
+          <div class="retrieval-audit-loss"><strong>{{ latestRetrievalAudit.lossPoint.label }}</strong><p>{{ latestRetrievalAudit.lossPoint.detail }}</p><small>Mode: {{ latestRetrievalAudit.index.mode }} · {{ latestRetrievalAudit.index.embeddedChunks }}/{{ latestRetrievalAudit.index.totalChunks }} chunks embedded</small></div>
+          <div v-if="latestRetrievalAudit.pricing" class="retrieval-audit-pricing"><strong>Pricing gate</strong><span>{{ latestRetrievalAudit.pricing.extractedCandidates }} extracted value{{ latestRetrievalAudit.pricing.extractedCandidates === 1 ? '' : 's' }} · {{ latestRetrievalAudit.pricing.canonicalVerifiedFacts }} verified canonical fact{{ latestRetrievalAudit.pricing.canonicalVerifiedFacts === 1 ? '' : 's' }}</span><small v-if="latestRetrievalAudit.pricing.candidateValues.length">{{ latestRetrievalAudit.pricing.candidateValues.map((candidate) => `${candidate.subject}: ${candidate.valueText}`).join(' · ') }}</small></div>
+          <details class="retrieval-audit-details"><summary>Show returned chunks and rerank scores</summary><div class="retrieval-audit-formula">{{ latestRetrievalAudit.rerank.formula }}</div><article v-for="candidate in latestRetrievalAudit.candidates" :key="candidate.chunkId" :class="['retrieval-candidate', { selected: candidate.selected }]" ><div class="retrieval-candidate-topline"><strong>#{{ candidate.rank }} → {{ candidate.rerankRank ? `#${candidate.rerankRank}` : 'dropped' }}</strong><span>{{ candidate.sourceType }} · {{ candidate.source }}</span><em v-if="candidate.rejectionReason">{{ candidate.rejectionReason }}</em></div><p>{{ candidate.contentPreview }}</p><small>lex {{ candidate.lexicalScore === null ? '—' : candidate.lexicalScore.toFixed(3) }} · vec {{ candidate.vectorScore === null ? '—' : candidate.vectorScore.toFixed(3) }} · fusion {{ candidate.fusionScore.toFixed(3) }} · rerank {{ candidate.rerankScore === null ? '—' : candidate.rerankScore.toFixed(3) }} · evidence {{ candidate.evidenceScore.toFixed(3) }}</small></article></details>
+        </section>
       </article>
       <aside class="test-owner-panel panel"><div class="agent-section-heading"><div><p class="section-kicker">Owner checks</p><h3>What to verify</h3></div></div><div class="owner-check-list"><div><span :class="statusClass(sessionHasGroundedAnswer)">✓</span><span><strong>Grounded answers</strong><small>{{ sessionHasGroundedAnswer ? 'Grounded in business knowledge' : 'Ask a knowledge question' }}</small></span></div><div><span :class="statusClass(sessionSourceCount > 0)">✓</span><span><strong>Sources</strong><small>{{ sessionSourceCount ? `${sessionSourceCount} source${sessionSourceCount === 1 ? '' : 's'}` : 'Sources appear with grounded answers' }}</small></span></div><div><span :class="statusClass(sessionHasAction)">✓</span><span><strong>Action flows</strong><small>{{ sessionHasAction ? 'Action flow is running in the conversation' : 'Try a quick action or ask for help' }}</small></span></div><div><span :class="statusClass(sessionHasCompletedAction)">✓</span><span><strong>Completion</strong><small>{{ sessionHasCompletedAction ? 'Test lead captured' : 'Submit the conversational form to verify' }}</small></span></div></div><div v-if="sessionHasCompletedAction" class="test-success"><strong>✓ Test lead captured</strong><button class="text-button" type="button" @click="emit('view-leads')">View in Leads →</button></div><div class="test-decision"><strong>{{ testCompleted ? 'Ready for the next step.' : 'Test a representative customer question.' }}</strong><p v-if="!testCompleted">Ask at least one question to unlock the go-live path.</p><p v-else-if="!isLive">Publish when the experience looks right.</p><p v-else>Your AI front desk is live.</p><div class="test-decision-actions"><Button variant="primary" size="small" :disabled="!testCompleted" @click="handleGoLive">{{ isLive ? 'View dashboard' : 'Go live' }} →</Button><Button variant="secondary" size="small" @click="emit('open-knowledge')">{{ openKnowledgeGaps.length ? 'Review answer gaps' : 'Improve knowledge' }}</Button><Button v-if="openKnowledgeGaps.length" variant="secondary" size="small" @click="emit('open-knowledge')">Add knowledge</Button></div></div><p class="test-owner-note">Internal details stay summarized here. Visitors only see the conversation.</p></aside>
     </div>
@@ -1222,6 +1274,34 @@ function openLiveWebsite(): void {
 .test-decision > p { margin: 5px 0 0; color: var(--agent-muted); font-size: 11px; line-height: 1.45; }
 .test-decision-actions { margin-top: 14px; }
 .test-conversation, .test-owner-panel { padding: 22px; }
+.retrieval-audit-card { display: grid; gap: 12px; margin-top: 18px; padding: 16px; border: 1px solid #d9e4f3; border-radius: 13px; background: linear-gradient(145deg, #f8fbff, #fff); }
+.retrieval-audit-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.retrieval-audit-heading h4 { margin: 0; color: var(--agent-ink); font-size: 14px; }
+.retrieval-audit-status { max-width: 48%; padding: 5px 8px; border-radius: 999px; font-size: 10px; font-weight: 800; line-height: 1.25; text-align: right; }
+.retrieval-audit-status.healthy { color: #08785d; background: #e7f8f1; }
+.retrieval-audit-status.attention { color: #8a5d0a; background: #fff2d6; }
+.retrieval-audit-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 7px; }
+.retrieval-audit-metrics > div { min-width: 0; padding: 9px; border: 1px solid #e1e8f2; border-radius: 9px; background: #fff; }
+.retrieval-audit-metrics strong, .retrieval-audit-metrics span { display: block; }
+.retrieval-audit-metrics strong { color: var(--agent-ink); font-size: 16px; }
+.retrieval-audit-metrics span { margin-top: 2px; color: var(--agent-muted); font-size: 9px; line-height: 1.2; }
+.retrieval-audit-query, .retrieval-audit-loss, .retrieval-audit-pricing { display: grid; gap: 4px; padding: 10px; border-radius: 9px; background: #eef5ff; }
+.retrieval-audit-query span, .retrieval-audit-query small, .retrieval-audit-loss small, .retrieval-audit-pricing span, .retrieval-audit-pricing small { color: var(--agent-muted); font-size: 10px; line-height: 1.35; }
+.retrieval-audit-query code { overflow-wrap: anywhere; color: #244b83; font-size: 11px; }
+.retrieval-audit-loss { border: 1px solid #f0d8a7; background: #fff9ed; }
+.retrieval-audit-loss strong, .retrieval-audit-pricing strong { color: var(--agent-ink); font-size: 11px; }
+.retrieval-audit-loss p { margin: 0; color: #6f5b35; font-size: 11px; line-height: 1.4; }
+.retrieval-audit-pricing { border: 1px solid #cfe5db; background: #f1fbf7; }
+.retrieval-audit-details { border-top: 1px solid #e1e8f2; padding-top: 10px; }
+.retrieval-audit-details summary { cursor: pointer; color: #2168d8; font-size: 11px; font-weight: 800; }
+.retrieval-audit-formula { margin: 9px 0; color: var(--agent-muted); font-size: 10px; line-height: 1.35; }
+.retrieval-candidate { display: grid; gap: 5px; margin-top: 8px; padding: 9px; border: 1px solid #e4e9f0; border-radius: 8px; background: #fff; }
+.retrieval-candidate.selected { border-color: #b8d0f5; }
+.retrieval-candidate-topline { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.retrieval-candidate-topline strong { color: var(--agent-ink); font-size: 10px; }
+.retrieval-candidate-topline span, .retrieval-candidate-topline em, .retrieval-candidate p, .retrieval-candidate small { color: var(--agent-muted); font-size: 9px; line-height: 1.35; }
+.retrieval-candidate-topline em { margin-left: auto; color: #8a5d0a; font-style: normal; }
+.retrieval-candidate p { margin: 0; color: #3b4d68; }
 .owner-check-list { display: grid; gap: 14px; margin-top: 18px; }
 .owner-check-list > div, .install-check-results { display: flex; gap: 10px; align-items: flex-start; }
 .owner-check-list > div > span:first-child { display: grid; width: 20px; height: 20px; flex: 0 0 20px; place-items: center; border-radius: 50%; font-size: 11px; font-weight: 800; }
@@ -1295,5 +1375,5 @@ function openLiveWebsite(): void {
 @media (max-width: 900px) { .agent-config-layout, .agent-test-layout { grid-template-columns: 1fr; } .preview-sticky { position: static; } .agent-settings-panel, .agent-form-panel, .agent-preview-column { display: block; width: 100%; } .agent-preview-column { order: 0; } .install-step-grid { grid-template-columns: 1fr; } }
 @media (max-width: 900px) { .agent-behavior-settings, .agent-behavior-preview { display: none; } .agent-behavior-settings.behavior-pane-active, .agent-behavior-preview.behavior-pane-active { display: block; } }
 @media (max-width: 640px) { .install-support { display: block; } .install-support-actions { justify-content: flex-start; margin-top: 16px; } .install-support-drawer { padding: 24px 18px; } }
-@media (max-width: 640px) { .agent-header-row, .install-status-card, .agent-section-footer, .agent-live-banner, .agent-capabilities-intro, .agent-capabilities-note { display: block; } .agent-header-row { display: flex; align-items: stretch; flex-direction: column; } .agent-header-actions, .agent-live-actions { margin-top: 16px; } .agent-header-actions { width: 100%; } .agent-header-actions > button { flex: 1 1 0; } .agent-behavior-action-bar { align-items: stretch; flex-direction: column; gap: 11px; } .agent-behavior-save-state small { white-space: normal; } .agent-behavior-action-buttons { width: 100%; } .agent-behavior-action-buttons .ds-button { flex: 1; } .agent-defaults-context { align-items: flex-start; flex-wrap: wrap; } .agent-defaults-context .text-button { margin-left: 33px; } .behavior-preview-context { align-items: flex-start; } .behavior-preview-context small { display: none; } .field-grid, .agent-knowledge-metrics { grid-template-columns: 1fr 1fr; } .agent-section { padding: 19px; } .quick-action-card { align-items: flex-start; } .quick-action-card-copy > span { white-space: normal; } .agent-journeys-heading { display: block; } .agent-journeys-heading .outline-button { margin-top: 14px; } .agent-journey-list { grid-template-columns: 1fr; } .test-conversation, .test-owner-panel { padding: 17px; } .install-status-list { margin-top: 15px; } .agent-capability-row { grid-template-columns: 28px minmax(0, 1fr) auto; } .agent-capability-row .capability-action { grid-column: 2 / -1; justify-self: start; padding-top: 0; } .agent-capabilities-note .outline-button { margin-top: 16px; } }
+@media (max-width: 640px) { .agent-header-row, .install-status-card, .agent-section-footer, .agent-live-banner, .agent-capabilities-intro, .agent-capabilities-note { display: block; } .agent-header-row { display: flex; align-items: stretch; flex-direction: column; } .agent-header-actions, .agent-live-actions { margin-top: 16px; } .agent-header-actions { width: 100%; } .agent-header-actions > button { flex: 1 1 0; } .agent-behavior-action-bar { align-items: stretch; flex-direction: column; gap: 11px; } .agent-behavior-save-state small { white-space: normal; } .agent-behavior-action-buttons { width: 100%; } .agent-behavior-action-buttons .ds-button { flex: 1; } .agent-defaults-context { align-items: flex-start; flex-wrap: wrap; } .agent-defaults-context .text-button { margin-left: 33px; } .behavior-preview-context { align-items: flex-start; } .behavior-preview-context small { display: none; } .field-grid, .agent-knowledge-metrics, .retrieval-audit-metrics { grid-template-columns: 1fr 1fr; } .agent-section { padding: 19px; } .quick-action-card { align-items: flex-start; } .quick-action-card-copy > span { white-space: normal; } .agent-journeys-heading { display: block; } .agent-journeys-heading .outline-button { margin-top: 14px; } .agent-journey-list { grid-template-columns: 1fr; } .test-conversation, .test-owner-panel { padding: 17px; } .install-status-list { margin-top: 15px; } .agent-capability-row { grid-template-columns: 28px minmax(0, 1fr) auto; } .agent-capability-row .capability-action { grid-column: 2 / -1; justify-self: start; padding-top: 0; } .agent-capabilities-note .outline-button { margin-top: 16px; } }
 </style>
