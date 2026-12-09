@@ -9285,6 +9285,10 @@ async function verifiedRetrievedPricingAnswer(
   // dedicated pricing page over homepage or product-page pricing mentions.
   const matches = (firstPartyPricingMatches.length ? firstPartyPricingMatches : firstPartyProductMatches).slice(0, 8);
   if (!matches.length) return { answer: null, retrieval, pricingCandidates: [] };
+  const selectedSourceIds = new Set(matches.map((match) => match.chunk.sourceId));
+  const sourceChunks = business.chunks
+    .filter((chunk) => selectedSourceIds.has(chunk.sourceId))
+    .map((chunk) => ({ sourceId: chunk.sourceId, content: chunk.content, metadata: chunk.metadata }));
   const candidates = extractWebsitePricingCandidates({
     sources: [...sourceById.values()].map((source) => ({
       id: source.id,
@@ -9294,7 +9298,12 @@ async function verifiedRetrievedPricingAnswer(
       contentHash: source.contentHash,
       lastCrawledAt: source.lastCrawledAt,
     })),
-    chunks: matches.map((match) => ({ sourceId: match.chunk.sourceId, content: match.chunk.content, metadata: match.chunk.metadata })),
+    // Retrieval selects the authoritative pricing source. Once selected, use
+    // every chunk from that source so a split pricing card cannot be reduced
+    // to whichever amount happened to win the reranker (usually `$0`).
+    chunks: sourceChunks.length > 0
+      ? sourceChunks
+      : matches.map((match) => ({ sourceId: match.chunk.sourceId, content: match.chunk.content, metadata: match.chunk.metadata })),
   });
   const pricingCandidates = candidates.map((candidate) => ({ subject: candidate.subject, valueText: candidate.valueText, source: candidate.sourceLabel }));
   if (!allowUnverifiedTest && business.ownershipStatus !== "verified" && !business.isInternalDemo) {
@@ -9958,7 +9967,10 @@ async function answerQuestion(
   const existingGap = business.knowledgeGaps.get(question.toLowerCase().replace(/\s+/g, " ").trim());
   const approvedGap = resolvedKnowledgeAnswer(business, question, initialIntent);
   const qnaLookupStartedAt = performance.now();
-  const qnaMatch = findCompatibleQna(question, business.qnas, 0.78);
+  // Pricing is a critical fact. Do not let a stale or partial website-derived
+  // Q&A (for example, "starts at $0") outrank the pricing resolver, which can
+  // select the current canonical facts or the trusted pricing source.
+  const qnaMatch = initialIntent === "pricing" ? null : findCompatibleQna(question, business.qnas, 0.78);
   const qnaLookupLatencyMs = Math.max(0, Math.round(performance.now() - qnaLookupStartedAt));
   if (approvedGap?.approvedAnswer && approvedGap.answerMode === "fixed_response") {
     const modelUsage: ModelUsage = {
@@ -14049,6 +14061,11 @@ function applyExperienceRuntimeAdaptation(
 ): ConversationAnswerResult {
   if (!assessment.signals.length || result.silent || result.handoff) return result;
   if (result.retrieval.reason?.startsWith("experience_recovery_")) return result;
+  // A visitor may repeat a question while reading or retrying the widget.
+  // Once the answer is grounded, replay it instead of replacing it with a
+  // frustration message. Recovery remains available when the answer is still
+  // ungrounded or failed validation.
+  if (assessment.likelyCause === "repeated_questions" && result.grounded && !result.failure) return result;
   if (assessment.runtimeAdaptation.strategy === "politely_end") {
     return {
       ...result,

@@ -82,6 +82,7 @@ function joinPlans(plans: DeterministicPricingPlan[]): string {
 
 function requestedPricingPeriod(question: string): string | null {
   const value = question.toLowerCase();
+  if (/\b(?:hourly|hourly\s+rate|per\s+hour|each\s+hour)\b/.test(value)) return "hour";
   const explicit = /\b(?:per|each)\s+(minute|min|hour|hr|day|week|month|mo|year|yr|user|seat)\b/.exec(value)?.[1]
     ?? /\b(?:minute|minutely|hour|hourly|day|daily|week|weekly|month|monthly|year|yearly|annual|user|seat)\b/.exec(value)?.[1];
   if (!explicit) return null;
@@ -127,13 +128,21 @@ export function renderDeterministicPricingAnswer(
     : [];
   const requestedPeriodPlan = periodPlans.length === 1 ? periodPlans[0] : null;
   const asksForLowest = /\b(?:cheapest|lowest(?:-priced)?|least expensive|most affordable)\b/i.test(question);
-  const answer = requestedPlan
-    ? `${requestedPlan.name} costs ${requestedPlan.price}.`
-    : requestedPeriodPlan
-      ? `The ${requestedPeriodPlan.name} plan is ${requestedPeriodPlan.price}.`
-    : plans.length >= 2 && !asksForLowest
-      ? `${businessName} has ${plans.length === 3 ? "three" : plans.length} plans: ${joinPlans(plans)}.`
-      : `${businessName} starts at ${lowest.price.formatted}.`;
+  const asksIfFreeForever = /\b(?:free\s+forever|always\s+free|permanently\s+free|free\s+for\s+good|stay\s+free)\b/i.test(question);
+  const freePlan = plans.find((plan) => /^free$/i.test(plan.name))
+    ?? plans.find((plan) => /^[$€£]0(?:\b|\s)/i.test(plan.price) && /\bfree\b/i.test(plan.price));
+  const freeForeverAnswer = asksIfFreeForever && freePlan && plans.length > 1
+    ? `No. ${businessName} has ${plans.length === 3 ? "three" : plans.length} plans: ${joinPlans(plans)}.`
+    : null;
+  const answer = freeForeverAnswer
+    ? freeForeverAnswer
+    : requestedPlan
+      ? `${requestedPlan.name} costs ${requestedPlan.price}.`
+      : requestedPeriodPlan
+        ? `The ${requestedPeriodPlan.name} plan is ${requestedPeriodPlan.price}.`
+        : plans.length >= 2 && !asksForLowest
+          ? `${businessName} has ${plans.length === 3 ? "three" : plans.length} plans: ${joinPlans(plans)}.`
+          : `${businessName} starts at ${lowest.price.formatted}.`;
 
   return {
     answer,

@@ -130,3 +130,28 @@ test("HuddleMate pricing cards promote zero, usage-based, and contact-sales fact
   assert.equal(candidates.every((candidate) => candidate.sourceHash === "huddlemate-pricing-v1"), true);
   assert.equal(candidates.every((candidate) => candidate.observedAt === "2026-12-06T12:00:00.000Z"), true);
 });
+
+test("reassembles split HuddleMate pricing cards before extracting values", () => {
+  const candidates = extractWebsitePricingCandidates({
+    sources: [{
+      id: "huddlemate-split-pricing",
+      url: "https://huddlemate.ai/pricing",
+      title: "HuddleMate Pricing",
+      pageType: "pricing",
+    }],
+    chunks: [
+      "Simple Usage Pricing Pay only for active assist minutes.",
+      "Simple Usage Pricing Free",
+      "Simple Usage Pricing $0",
+      "Simple Usage Pricing Free 5 Min Per Hour",
+      "Standard $9.99 Per Hour",
+      "Enterprise Let’s Talk",
+    ].map((content) => ({ sourceId: "huddlemate-split-pricing", content, metadata: { headingPath: ["Simple Usage Pricing"] } })),
+  });
+
+  assert.deepEqual(candidates.map((candidate) => [candidate.subject, candidate.valueText]), [
+    ["Free", "$0 · 5 free minutes per hour"],
+    ["Standard", "$9.99/hour"],
+    ["Enterprise", "Contact sales"],
+  ]);
+});

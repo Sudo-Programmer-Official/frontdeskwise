@@ -181,8 +181,12 @@ function planNameBeforeIndex(text: string, index: number, chunk: PricingExtracti
   const marked = /(?:plan|tier|package|option)s?\b\s*(?:is|:|[-–—])?\s*([A-Za-z][A-Za-z0-9&+ -]{1,42})$/i.exec(segment)?.[1];
   const capitalizedTail = /\b([A-Z][A-Za-z0-9&+]*(?:\s+[A-Z][A-Za-z0-9&+]*(?:\s+[A-Z][A-Za-z0-9&+]*)?)?)$/.exec(segment)?.[1];
   const heading = headingCandidate(chunk);
-  const direct = cleanPlanName(marked ?? capitalizedTail ?? segment);
+  const planLabelPattern = /\b(?:free|standard|enterprise|starter|basic|premium|professional|pro|team|business|core|growth|complete|plus)\s*$/i;
+  const explicitPlan = planLabelPattern.exec(segment)?.[0]
+    ?? [...segments].reverse().map((candidate) => planLabelPattern.exec(candidate)?.[0]).find(Boolean);
+  const direct = cleanPlanName(marked ?? explicitPlan ?? capitalizedTail ?? segment);
   if (marked && direct) return direct;
+  if (explicitPlan && direct) return direct;
   if (heading) return heading;
   // Do not turn marketing prose such as “See how it works From $65/month”
   // into a fake plan name. A price without a recoverable card heading is
@@ -199,8 +203,11 @@ function planNameBefore(text: string, price: PriceMatch, chunk: PricingExtractio
 
 function allowanceAfterPrice(text: string, price: PriceMatch): string | null {
   const after = text.slice(price.index + price.length, Math.min(text.length, price.index + price.length + 180));
-  const match = /\b(?:\d[\d,]*(?:\.\d+)?\s+)?(?:free\s+)?(?:minutes?|hours?|days?|weeks?|months?|users?|seats?)\s+per\s+(?:minute|hour|day|week|month|year|user|seat)\b/i.exec(after);
-  return match?.[0]?.replace(/\s+/g, " ").trim() || null;
+  const match = /\b(?:(free)\s+)?(\d[\d,]*(?:\.\d+)?)\s+(?:(free)\s+)?(minutes?|mins?|hours?|days?|weeks?|months?|users?|seats?)\s+per\s+(minute|min|hour|day|week|month|year|user|seat)\b/i.exec(after);
+  if (!match) return null;
+  const unit = match[4].toLowerCase().startsWith("min") ? "minutes" : match[4].toLowerCase().replace(/s$/, "") + "s";
+  const period = match[5].toLowerCase().startsWith("min") ? "minute" : match[5].toLowerCase();
+  return `${match[2]}${match[1] || match[3] ? " free" : ""} ${unit} per ${period}`;
 }
 
 function valueText(price: PriceMatch, allowance?: string | null): string {
@@ -247,15 +254,46 @@ export function extractWebsitePricingCandidates(input: {
   const sources = new Map(input.sources.map((source) => [source.id, source]));
   const candidates: WebsitePricingCandidate[] = [];
   const seen = new Set<string>();
+  const seenPrices = new Set<string>();
 
+  // Crawlers commonly split a pricing card into several chunks: one chunk
+  // contains the heading, another the amount, and another the allowance or
+  // CTA. Extract a source-level view first so those boundaries stay visible
+  // to the deterministic parser instead of collapsing the page to `$0`.
+  const chunksBySource = new Map<string, PricingExtractionChunk[]>();
   for (const chunk of input.chunks) {
+    const sourceChunks = chunksBySource.get(chunk.sourceId) ?? [];
+    sourceChunks.push(chunk);
+    chunksBySource.set(chunk.sourceId, sourceChunks);
+  }
+  const sourceAggregates = [...chunksBySource.entries()]
+    .map(([sourceId, chunks]) => {
+      if (chunks.length < 2) return null;
+      const source = sources.get(sourceId);
+      if (!source) return null;
+      const content = chunks.map((chunk) => chunk.content.trim()).filter(Boolean).join("\n");
+      return content && sourceLooksLikePricing(source, content)
+        ? { sourceId, content } satisfies PricingExtractionChunk
+        : null;
+    })
+    .filter((chunk): chunk is PricingExtractionChunk => Boolean(chunk));
+
+  for (const chunk of [...sourceAggregates, ...input.chunks]) {
     const source = sources.get(chunk.sourceId);
     if (!source) continue;
-    const content = chunk.content.replace(/\s+/g, " ").trim();
+    // Keep line boundaries because the crawler may put a card heading in one
+    // chunk and its amount/CTA in the next. They are plan boundaries, not
+    // disposable whitespace.
+    const content = chunk.content.replace(/[ \t\r\f]+/g, " ").replace(/\n{2,}/g, "\n").trim();
     if (!content || !sourceLooksLikePricing(source, content)) continue;
     for (const price of priceMatches(content)) {
       const subject = planNameBefore(content, price, chunk) ?? fallbackPlanName(content, price);
       if (!subject) continue;
+      const priceKey = `${chunk.sourceId}|${price.currency}|${price.amount}|${price.period ?? ""}`;
+      // Prefer the source-level candidate, which has the most context (for
+      // example the Free allowance), over a later isolated duplicate chunk.
+      if (seenPrices.has(priceKey)) continue;
+      seenPrices.add(priceKey);
       // business_facts permits one active website fact per source/kind/subject/
       // predicate. Keep extraction aligned with that invariant when a page
       // repeats a plan heading around multiple price tokens (for example a
